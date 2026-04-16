@@ -1,0 +1,12 @@
+#ifndef KERNEL_H
+#define KERNEL_H
+
+
+#include <utils/hello.h>
+#include <utils/utils.h>
+
+void obtener_config();
+
+#endif
+
+
