@@ -6,6 +6,7 @@
 #include <utils/utils.h>
 
 void obtener_config();
+void verificar_conexion(int socket);
 
 #endif
 
