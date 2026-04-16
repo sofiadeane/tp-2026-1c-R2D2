@@ -16,4 +16,4 @@ int iniciar_servidor(char* puerto);
 int esperar_conexion(int socket_servidor);
 int crear_conexion(char *ip, char* puerto);
 void liberar_conexion(int socket_cliente);
-t_log* iniciar_logger(void);
+//t_log* iniciar_logger(void);
