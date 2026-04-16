@@ -53,7 +53,7 @@ int main(void){
 
     /* ---------------------- MEMORY STICK COMO SERVIDOR DEL CPU ---------------------------*/
 	char* puerto_ms = config_get_string_value(config, "PUERTO");
-	int servidor_memStick_fd = iniciar_servidor_kernel(puerto_ms);
+	int servidor_memStick_fd = iniciar_servidor(puerto_ms);
 	log_info(logger, "Memory Stick listo para recibir a la CPU en puerto %s", puerto_ms);
 	int cpu_fd = esperar_cliente(servidor_memStick_fd);
 

@@ -29,8 +29,7 @@ typedef enum {
 
 void saludar(char* quien);
 
-int iniciar_servidor(int puerto);
-int iniciar_servidor_kernel(char* puerto);
+int iniciar_servidor(char* puerto);
 void obtener_config();
 void* manejar_cliente(void* args);
 void aceptar_conexiones(int socket_servidor);
@@ -38,6 +37,6 @@ void aceptar_conexiones(int socket_servidor);
 extern t_config* config;
 extern t_log* logger;
 extern t_log_level log_level;
-extern int puerto_escucha;
+extern char* puerto_escucha;
 
 #endif

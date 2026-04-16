@@ -1,11 +1,11 @@
-#include <utils/hello.h>
+#include "utils/hello.h"
 
 void saludar(char* quien) {
     printf("Hola desde %s!!\n", quien);
 }
 char* puerto;
 
-int iniciar_servidor_kernel(char* puerto) {
+int iniciar_servidor(char* puerto) {
     int socket_servidor;
     struct addrinfo hints, *servinfo;
 

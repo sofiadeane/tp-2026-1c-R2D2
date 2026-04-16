@@ -106,7 +106,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     
-    int socket_servidor = iniciar_servidor_kernel(puerto_escucha);
+    int socket_servidor = iniciar_servidor(puerto_escucha);
     if (socket_servidor < 0) {
         log_error(logger, "No se pudo iniciar el servidor en puerto %s", puerto_escucha);
         return 1;
@@ -119,7 +119,7 @@ int main(int argc, char* argv[]) {
 }
 
 void obtener_config() {
-    config = config_create("kernel_memory.config");
+    config = config_create("src/kernel_memory.config");
     if (!config) {
         printf("Error al cargar la configuración\n");
         exit(1);
