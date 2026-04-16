@@ -16,6 +16,7 @@ t_config* iniciar_config(void);
 void leer_consola(t_log* logger);
 void paquete(int conexion);
 void terminar_programa(int conexion, t_log* logger, t_config* config);
+
 void iterator(char* value);
 
 #endif
