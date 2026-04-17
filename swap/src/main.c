@@ -1,6 +1,51 @@
-#include <utils/hello.h>
+#include "swap.h"
+
+t_config* config;
+t_log* logger;
+t_log_level log_level;
+char* ip_kernel;
+char* puerto_kernel;
+int socket_kmem;
 
 int main(int argc, char* argv[]) {
     saludar("swap");
+    ObtenerConfig();
+
+    logger = log_create("swap.log","SWAP", true, log_level);
+
+    socket_kmem = crear_conexion(ip_kernel, puerto_kernel);
+    if(socket_kmem == -1){
+    log_error(logger, "No se pudo conectar al kernel");
+    return EXIT_FAILURE;
+    }
+
+    log_info(logger, "Conectado al kernel memory");
+
+    // Enviar tipo de modulo y esperar confirmacion del kernel memory
+    t_modulo mi_tipo = SWAP;
+    if (send(socket_kmem, &mi_tipo, sizeof(int), 0) == -1) {
+        log_error(logger, "Error al enviar identificacion al kernel memory");
+        close(socket_kmem);
+        return EXIT_FAILURE;
+    }
+
+    int confirmacion = 0;
+    if (recv(socket_kmem, &confirmacion, sizeof(int), 0) > 0 && confirmacion == 1) {
+        log_info(logger, "Handshake exitoso con kernel memory");
+    } else {
+        log_error(logger, "Error en handshake con kernel memory");
+        close(socket_kmem);
+        return EXIT_FAILURE;
+    }
+
     return 0;
 }
+
+
+void obtener_config(){
+    config = config_create("swap.config");
+    ip_kernel = config_get_string_value(config, "IP_KERNEL");
+    puerto_kernel = config_get_int_value(config, "PUERTO_KERNEL");
+    log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
+}
+
