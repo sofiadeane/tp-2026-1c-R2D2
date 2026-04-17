@@ -39,8 +39,19 @@ int main(){
     socket_io = esperar_conexion(socket_servidor);
     log_info(logger, "Se conecto un i/o");
 
+    //  identificar un IO y decirle q esta todo chill
+    t_modulo tipo_cliente;
+    recv(socket_io, &tipo_cliente, sizeof(int), 0);
+    int confirmacion = 1;
+    send(socket_io, &confirmacion, sizeof(int), 0);
+
+    if (tipo_cliente == IO) {
+        log_info(logger, "Se conecto un modulo IO");
+    } else {
+        log_info(logger, "Se conecto un cliente de tipo desconocido: %d", tipo_cliente);
+    }
+
     // liberar_conexion();
     return 0;
 }
-
 
