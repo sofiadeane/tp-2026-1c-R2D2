@@ -9,7 +9,7 @@ int socket_ksch;
 
 int main(int argc, char* argv[]) {
     saludar("io");
-    ObtenerConfig();
+    obtener_config();
 
     logger = log_create("io.log", "IO", true, log_level);
 
