@@ -24,7 +24,9 @@ typedef enum {
     CPU      = 1,
     KS       = 2,
     SWAP     = 3,
-    MEMSTICK = 4
+    MEMSTICK = 4,
+    IO       = 5,
+    KM       = 6
 } t_modulo;
 
 void saludar(char* quien);
