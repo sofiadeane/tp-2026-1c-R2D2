@@ -1,21 +1,6 @@
 #include "utils_client.h"
 
 
-void* serializar_paquete(t_paquete* paquete, int bytes)
-{
-	void * magic = malloc(bytes);
-	int desplazamiento = 0;
-
-	memcpy(magic + desplazamiento, &(paquete->codigo_operacion), sizeof(int));
-	desplazamiento+= sizeof(int);
-	memcpy(magic + desplazamiento, &(paquete->buffer->size), sizeof(int));
-	desplazamiento+= sizeof(int);
-	memcpy(magic + desplazamiento, paquete->buffer->stream, paquete->buffer->size);
-	desplazamiento+= paquete->buffer->size;
-
-	return magic;
-}
-
 int crear_conexion(char *ip, char* puerto)
 {
 	struct addrinfo hints;
@@ -61,6 +46,20 @@ int crear_conexion(char *ip, char* puerto)
 	freeaddrinfo(server_info);
 	return socket_cliente;
 
+}
+
+void* serializar_paquete(t_paquete* paquete, int bytes)
+{
+	void* magic = malloc(bytes);
+	int desplazamiento = 0;
+
+	memcpy(magic + desplazamiento, &(paquete->codigo_operacion), sizeof(int));
+	desplazamiento += sizeof(int);
+	memcpy(magic + desplazamiento, &(paquete->buffer->size), sizeof(int));
+	desplazamiento += sizeof(int);
+	memcpy(magic + desplazamiento, paquete->buffer->stream, paquete->buffer->size);
+
+	return magic;
 }
 
 void enviar_mensaje(char* mensaje, int socket_cliente)

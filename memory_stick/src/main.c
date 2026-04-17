@@ -1,150 +1,142 @@
 #include <utils/hello.h>
 #include "memory_stick.h"
-#include <readline/readline.h>
 
 t_log* logger;
+t_config* config;
+t_log_level log_level;
+char* puerto_escucha;
 
 int main(void){
-    /* ----------------------MEMORY STICK COMO CLIENTE DEL MEMORY KERNEL---------------------------*/
-    // datos del memory kernel
+	saludar("memory_stick");
+
+	obtener_config();
+
+	logger = iniciar_logger();
+	log_info(logger, "Logger Memory Sticks creado");
+
+	/* ----------------------MEMORY STICK COMO CLIENTE DEL MEMORY KERNEL---------------------------*/
 	int conexion_memKernel;
 	char* ip_memKernel;
 	char* puerto_memKernel;
 
-	// Inicio LOGS & CONFIG
-	logger = iniciar_logger();
-	log_info(logger, "Logger Memory Sticks creado");
-
-	t_config* config = iniciar_config();
-
-	// Definimos el memory stick como memory stick y buscamos el tamanio en cofig
 	int tipo = MEMSTICK;
 	int tamanio = config_get_int_value(config, "TAMANIO");
 
-
-    // Buscamos y loggeamos los valores de config
 	ip_memKernel = config_get_string_value(config, "IP_KMEM");
 	puerto_memKernel = config_get_string_value(config, "PUERTO_KMEM");
 
-	//log_info(logger, "IP: %s", ip_memKernel);
-	//log_info(logger, "Puerto: %s", puerto_memKernel);
-	//log_info(logger, "Clave: %s", clave);
-	//leer_consola(logger);
-
-
-    //crear conexion
 	conexion_memKernel = crear_conexion(ip_memKernel, puerto_memKernel);
 	if (conexion_memKernel == -1) {
 		log_error(logger, "No se pudo conectar al Kernel Memory en %s:%s", ip_memKernel, puerto_memKernel);
 		return EXIT_FAILURE;
 	}
 
-	// Identificarse ante kernel_memory: MEMSTICK + tamanio
-	
 	send(conexion_memKernel, &tipo, sizeof(int), 0);
 	send(conexion_memKernel, &tamanio, sizeof(int), 0);
 
-	// Esperar confirmacion del kernel_memory
 	int ok;
 	recv(conexion_memKernel, &ok, sizeof(int), 0);
 	log_info(logger, "Identificacion ante Kernel Memory exitosa");
 
+	/* ---------------------- MEMORY STICK COMO SERVIDOR DEL CPU ---------------------------*/
+	int socket_servidor;
 
-
-    /* ---------------------- MEMORY STICK COMO SERVIDOR DEL CPU ---------------------------*/
-	char* puerto_ms = config_get_string_value(config, "PUERTO");
-	int servidor_memStick_fd = iniciar_servidor(puerto_ms);
-	log_info(logger, "Memory Stick listo para recibir a la CPU en puerto %s", puerto_ms);
-	int cpu_fd = esperar_cliente(servidor_memStick_fd);
-
-	t_list* lista;
-	while (1) {
-		int cod_op = recibir_operacion(cpu_fd);
-		switch (cod_op) {
-		case MENSAJE:
-			recibir_mensaje(cpu_fd);
-			break;
-		case PAQUETE:
-			lista = recibir_paquete(cpu_fd);
-			log_info(logger, "Me llegaron los siguientes valores:");
-			list_iterate(lista, (void*) iterator);
-			break;
-		case -1:
-			log_error(logger, "La CPU se desconecto. Apagando Memory Stick");
-			terminar_programa(conexion_memKernel, logger, config);
-			return EXIT_FAILURE;
-		default:
-			log_warning(logger, "Operacion desconocida");
-			break;
-		}
+	socket_servidor = iniciar_servidor(puerto_escucha);
+	if (socket_servidor < 0) {
+		log_error(logger, "No se pudo iniciar el servidor en puerto %s", puerto_escucha);
+		return EXIT_FAILURE;
 	}
-	terminar_programa(conexion_memKernel, logger, config);
+
+	log_info(logger, "Servidor escuchando en puerto %s", puerto_escucha);
+	aceptar_conexiones(socket_servidor);
+
+	terminar_programa(socket_servidor, logger, config);
 	return EXIT_SUCCESS;
 }
 
-// FUNCIONES MEM STICK COMO CLIENTE
-t_log* iniciar_logger(void){
-	t_log* nuevo_logger = log_create("plug&pray.log", "MEM_STICKS", true, LOG_LEVEL_INFO);
+void obtener_config() {
+	config = config_create("memory_stick.config");
+	if (!config) {
+		printf("Error al cargar la configuracion\n");
+		exit(EXIT_FAILURE);
+	}
+	puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
+	log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
+}
 
-	if(nuevo_logger == NULL){
+t_log* iniciar_logger(void){
+	t_log* nuevo_logger = log_create("memory_stick.log", "MEM_STICKS", true, log_level);
+	if (nuevo_logger == NULL) {
 		printf("No se pudo crear el logger Memory Sticks\n");
 		exit(EXIT_FAILURE);
 	}
-	
 	return nuevo_logger;
 }
 
-t_config* iniciar_config(void){
-	t_config* nuevo_config = config_create("memory_stick.config");
-	if(nuevo_config == NULL){
-		printf("No se pudo abrir memory_stick.config\n");
-		abort();
-	}
-
-	return nuevo_config;
-}
-
-void leer_consola(t_log* logger){
-	char* leido = readline("> ");
-
-	while(leido != NULL && strcmp(leido, "") != 0) {
-		log_info(logger, "%s", leido);
-		free(leido);
-		leido = readline("> ");
-	}
-
-	if(leido != NULL) {
-		free(leido);
-	}
-}
-
-void paquete(int conexion){
-	char* leido;
-	t_paquete* paquete = crear_paquete();
-
-	leido = readline("> ");
-
-	while(leido != NULL && strcmp(leido, "") != 0) {
-		agregar_a_paquete(paquete, leido, strlen(leido) + 1);
-		free(leido);
-		leido = readline("> ");
-	}
-
-	if(leido != NULL) {
-		free(leido);
-	}
-
-	enviar_paquete(paquete, conexion);
-	eliminar_paquete(paquete);
-}
-
-void terminar_programa(int conexion, t_log* logger, t_config* config)
-{
+void terminar_programa(int conexion, t_log* logger, t_config* config){
 	log_destroy(logger);
 	config_destroy(config);
 	liberar_conexion(conexion);
 }
 
-void iterator(char* value) {
-	    log_info(logger,"%s", value);
-    }
+void* manejar_cliente(void* args) {
+	t_cliente* cliente = (t_cliente*)args;
+
+	int ok = 1;
+
+	if (strcmp(cliente->tipo, "CPU") == 0) {
+		send(cliente->socket, &ok, sizeof(int), 0);
+		log_info(logger, "## CPU %d conectada y lista", cliente->id);
+	} else {
+		log_info(logger, "Se trato de conectar alguien q na q ver");
+		free(cliente->tipo);
+		free(cliente);
+		return (void*)1;
+	}
+
+	free(cliente->tipo);
+	free(cliente);
+	return NULL;
+}
+
+void aceptar_conexiones(int socket_servidor) {
+	struct sockaddr_in dir_cliente;
+	socklen_t tam_direccion = sizeof(struct sockaddr_in);
+
+	while (1) {
+		int socket_cliente = accept(socket_servidor, (struct sockaddr*)&dir_cliente, &tam_direccion);
+
+		if (socket_cliente < 0) {
+			log_error(logger, "Error al aceptar conexion");
+			continue;
+		}
+
+		log_info(logger, "## Nueva conexion entrante (socket %d)", socket_cliente);
+
+		int tipo;
+		recv(socket_cliente, &tipo, sizeof(int), 0);
+
+		t_cliente* nuevo_cliente = malloc(sizeof(t_cliente));
+		nuevo_cliente->socket = socket_cliente;
+		nuevo_cliente->tipo = malloc(50);
+
+		switch(tipo) {
+			case CPU:
+				strcpy(nuevo_cliente->tipo, "CPU");
+				recv(socket_cliente, &nuevo_cliente->id, sizeof(int), 0);
+				break;
+			default:
+				log_error(logger, "## Identificacion fallida: tipo incorrecto (%d) en socket %d", tipo, socket_cliente);
+				free(nuevo_cliente->tipo);
+				free(nuevo_cliente);
+				close(socket_cliente);
+				continue;
+		}
+
+		log_info(logger, "## Identificacion correcta: modulo %s en socket %d", nuevo_cliente->tipo, socket_cliente);
+
+		pthread_t hilo;
+		pthread_create(&hilo, NULL, manejar_cliente, (void*)nuevo_cliente);
+		pthread_detach(hilo);
+	}
+}
