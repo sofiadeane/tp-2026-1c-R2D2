@@ -35,9 +35,9 @@ int main(){
     
     verificar_conexion(socket_kernel_memory);
 
-    log_info(logger, "llegue hasta aca");
-    socket_io = esperar_conexion(socket_servidor);
-    log_info(logger, "Se conecto un i/o");
+//    log_info(logger, "llegue hasta aca");
+//    socket_io = esperar_conexion(socket_servidor);
+//    log_info(logger, "Se conecto un i/o");
 
     aceptar_conexiones(socket_servidor);
     // liberar_conexion();
@@ -112,7 +112,7 @@ void aceptar_conexiones(int socket_servidor) {
                 recv(socket_cliente, &nuevo_cliente->id, sizeof(int), 0);
                 break;
                 
-            case 2:  // I/O
+            case 5:  // I/O
                 strcpy(nuevo_cliente->tipo, "IO");
                 nuevo_cliente->id = -1;
                 break;
