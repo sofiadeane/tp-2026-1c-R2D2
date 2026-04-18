@@ -7,6 +7,8 @@
 
 void obtener_config();
 void verificar_conexion(int socket);
+void aceptar_conexiones(int socket_servidor);
+void* manejar_cliente(void*args);
 
 #endif
 

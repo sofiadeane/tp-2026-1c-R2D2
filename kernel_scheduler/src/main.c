@@ -39,19 +39,103 @@ int main(){
     socket_io = esperar_conexion(socket_servidor);
     log_info(logger, "Se conecto un i/o");
 
-    //  identificar un IO y decirle q esta todo chill
-    t_modulo tipo_cliente;
-    recv(socket_io, &tipo_cliente, sizeof(int), 0);
-    int confirmacion = 1;
-    send(socket_io, &confirmacion, sizeof(int), 0);
-
-    if (tipo_cliente == IO) {
-        log_info(logger, "Se conecto un modulo IO");
-    } else {
-        log_info(logger, "Se conecto un cliente de tipo desconocido: %d", tipo_cliente);
-    }
-
+    aceptar_conexiones(socket_servidor);
     // liberar_conexion();
     return 0;
 }
 
+typedef struct {
+    int socket;
+    char* tipo;  // "CPU", "IO", "PROCESO", etc.
+    int id;      // Para identificar CPUs o procesos
+} t_cliente_scheduler;
+
+void* manejar_cliente(void* args) {
+    t_cliente_scheduler* cliente = (t_cliente_scheduler*)args;
+    
+    int ok = 1;
+    
+    if (strcmp(cliente->tipo, "CPU") == 0) {
+        send(cliente->socket, &ok, sizeof(int), 0);
+        log_info(logger, "## CPU %d conectada y lista", cliente->id);
+        
+        
+    } else if (strcmp(cliente->tipo, "IO") == 0) {
+        send(cliente->socket, &ok, sizeof(int), 0);
+        log_info(logger, "## I/O conectado y listo (socket %d)", cliente->socket);
+        
+    } else if (strcmp(cliente->tipo, "PROCESO") == 0) {
+        send(cliente->socket, &ok, sizeof(int), 0);
+        log_info(logger, "## Proceso conectado (socket %d)", cliente->socket);
+        
+    } else {
+        log_error(logger, "Tipo de cliente desconocido: %s", cliente->tipo);
+        close(cliente->socket);
+    }
+    
+    free(cliente->tipo);
+    free(cliente);
+    return NULL;
+}
+
+void aceptar_conexiones(int socket_servidor) {
+    struct sockaddr_in dir_cliente;
+    socklen_t tam_direccion = sizeof(struct sockaddr_in);
+    
+    while (1) {
+        int socket_cliente = accept(socket_servidor, (struct sockaddr*)&dir_cliente, &tam_direccion);
+        
+        if (socket_cliente < 0) {
+            log_error(logger, "Error al aceptar conexión");
+            continue;
+        }
+        
+        log_info(logger, "## Nueva conexion entrante (socket %d)", socket_cliente);
+        
+        int tipo;
+        int bytes_recibidos = recv(socket_cliente, &tipo, sizeof(int), 0);
+        
+        if (bytes_recibidos <= 0) {
+            log_error(logger, "Error al recibir identificación del cliente");
+            close(socket_cliente);
+            continue;
+        }
+        
+        t_cliente_scheduler* nuevo_cliente = malloc(sizeof(t_cliente_scheduler));
+        nuevo_cliente->socket = socket_cliente;
+        nuevo_cliente->tipo = malloc(50);
+        
+
+        switch(tipo) {
+            case 1:  // CPU (ejemplo)
+                strcpy(nuevo_cliente->tipo, "CPU");
+                recv(socket_cliente, &nuevo_cliente->id, sizeof(int), 0);
+                break;
+                
+            case 2:  // I/O
+                strcpy(nuevo_cliente->tipo, "IO");
+                nuevo_cliente->id = -1;
+                break;
+                
+            case 3:  // PROCESO
+                strcpy(nuevo_cliente->tipo, "PROCESO");
+                recv(socket_cliente, &nuevo_cliente->id, sizeof(int), 0);
+                break;
+                
+            default:
+                log_error(logger, "## Identificacion fallida: tipo desconocido (%d) en socket %d", tipo, socket_cliente);
+                free(nuevo_cliente->tipo);
+                free(nuevo_cliente);
+                close(socket_cliente);
+                continue;
+        }
+        
+        log_info(logger, "## Identificacion correcta: modulo %s en socket %d", 
+                 nuevo_cliente->tipo, socket_cliente);
+        
+        // Crear un hilo para atender a este cliente
+        pthread_t hilo;
+        pthread_create(&hilo, NULL, manejar_cliente, (void*)nuevo_cliente);
+        pthread_detach(hilo);  // El hilo se limpia automáticamente al terminar
+    }
+}
