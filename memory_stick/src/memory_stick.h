@@ -7,8 +7,7 @@
 #include <commons/string.h>
 #include <commons/config.h>
 
-#include "utils_client.h"
-#include "utils_server.h"
+#include <utils/utils.h>
 
 void obtener_config();
 t_log* iniciar_logger(void);
