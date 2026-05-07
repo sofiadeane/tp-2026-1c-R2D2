@@ -79,6 +79,7 @@ void terminar_programa(int conexion, t_log* logger, t_config* config){
 	liberar_conexion(conexion);
 }
 
+/*
 void* manejar_cliente(void* args) {
 	t_cliente* cliente = (t_cliente*)args;
 
@@ -140,3 +141,4 @@ void aceptar_conexiones(int socket_servidor) {
 		pthread_detach(hilo);
 	}
 }
+*/

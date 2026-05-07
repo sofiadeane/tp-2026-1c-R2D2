@@ -47,3 +47,5 @@ int recibir_operacion(int socket_cliente);
 void* recibir_buffer(int* size, int socket_cliente);
 void recibir_mensaje(int socket_cliente);
 t_list* recibir_paquete(int socket_cliente);
+void* manejar_cliente(void*args);
+void aceptar_conexiones(int socket_servidor);
