@@ -5,8 +5,16 @@
       "name": "run",
       "type": "cppdbg",
       "request": "launch",
-      "program": "${workspaceFolder}/bin/${workspaceFolderBasename}",
-      "args": [],
+      // 1. Apuntá al ejecutable compilado (suele estar en la carpeta bin)
+      "program": "${workspaceFolder}/bin/kernel_scheduler", 
+            
+      // 2. ACÁ VAN LOS PARÁMETROS: Cada argumento es un string separado en la lista
+      "args": [
+          "${workspaceFolder}/src/scheduler.config",
+          "${workspaceFolder}/scripts/proceso_cero.txt"
+      ],
+     // "program": "${workspaceFolder}/bin/${workspaceFolderBasename}",
+     // "args": [],
       "stopAtEntry": false,
       "cwd": "${workspaceFolder}",
       "environment": [],

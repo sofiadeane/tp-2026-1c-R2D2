@@ -1,8 +1,6 @@
 #include "../utils/utils.h"
 #include "../utils/hello.h"
 
-// KERNEL SCHEDULER ES CLIENTE DE KERNEL MEMORY
-// aca creo la conexion con kernel memory (server)
 int crear_conexion(char *ip, char* puerto)
 {
 	struct addrinfo hints;
@@ -53,50 +51,6 @@ void liberar_conexion(int socket_cliente)
 	close(socket_cliente);
 }
 
-// MODO SERVER (PARA I/O, N CPUS)
-
-// t_log* iniciar_logger(void)
-// {
-// 	t_log* nuevo_logger=log_create("cliente_log.log","CLIENTE_LOG",true,LOG_LEVEL_INFO);
-	
-// 	if (nuevo_logger == NULL){
-// 		perror("No se pudo crear el log");
-// 		exit(EXIT_FAILURE);
-// 	}
-
-// 	return nuevo_logger;
-// }
-
-// int iniciar_servidor(char* puerto)
-// {
-// 	int socket_servidor;
-
-// 	struct addrinfo hints, *servinfo;
-
-// 	memset(&hints, 0, sizeof(hints));
-// 	hints.ai_family = AF_INET;
-// 	hints.ai_socktype = SOCK_STREAM;
-// 	hints.ai_flags = AI_PASSIVE;
-
-// 	getaddrinfo(NULL, puerto, &hints, &servinfo);
-
-// 	// Creamos el socket de escucha del servidor
-// 	socket_servidor = socket(servinfo->ai_family,
-// 						servinfo->ai_socktype,
-// 						servinfo->ai_protocol);
-// 	log_info(logger, "se creo el socket");
-// 	// Asociamos el socket a un puerto
-// 	bind(socket_servidor, servinfo->ai_addr, servinfo->ai_addrlen);
-// 	log_info(logger, "se asocio el socket");
-// 	// Escuchamos las conexiones entrantes
-// 	listen(socket_servidor, SOMAXCONN);
-// 	log_info(logger, "se inicio el servidor");
-// 	freeaddrinfo(servinfo);
-// 	log_trace(logger,"Listo para escuchar a mi cliente");
-
-// 	return socket_servidor;
-// }
-
 int esperar_conexion(int socket_servidor)
 {
 	log_info(logger,"estoy esperando un cliente");
@@ -113,9 +67,6 @@ int esperar_conexion(int socket_servidor)
 	return socket_cliente;
 }
 
-//int RecibirEntero(int socket_emisor);
-
-//void EnviarEntero(int socket_receptor, int entero);
 
 void verificar_conexion(int socket_kernel_memory){
 	    if (socket_kernel_memory != -1) {
@@ -325,8 +276,10 @@ void* manejar_cliente(void* args) {
         log_info(logger, "## I/O conectado y listo (socket %d)", cliente->socket);
         
     } 
+
+    atender_cliente(cliente->socket, cliente->tipo);
  
-    
+    close(cliente->socket);
     free(cliente->tipo);
     free(cliente);
     return NULL;
@@ -390,4 +343,52 @@ void aceptar_conexiones(int socket_servidor) {
         pthread_create(&hilo, NULL, manejar_cliente, (void*)nuevo_cliente);
         pthread_detach(hilo);
     }
+}
+
+void atender_cliente(int socket_cliente, char* tipo_cliente) {
+    int cod_op;
+    
+    // Bucle infinito escuchando peticiones
+    while ((cod_op = recibir_operacion(socket_cliente)) != -1) {
+        
+        switch (cod_op) {
+            case INICIAR_PROCESO:
+            log_info(logger, "Peticion de INICIAR_PROCESO recibida.");
+            t_list* paquete_inicio = recibir_paquete(socket_cliente);
+            
+            uint32_t* pid = list_get(paquete_inicio, 0);
+            char* path = list_get(paquete_inicio, 1);
+            log_info(logger, "Me pidieron crear estructuras para el PID %d con path %s", *pid, path);
+            
+            list_destroy_and_destroy_elements(paquete_inicio, free);
+            break;
+            case PEDIR_INSTRUCCIONES:
+                log_info(logger, "Me pidieron instrucciones (%s). Devolviendo mock...", tipo_cliente);
+                enviar_mensaje("SET AX 1\nSUM AX AX\nEXIT", socket_cliente); 
+                break;
+
+            case CONSULTAR_ESPACIO_LIBRE:
+                log_info(logger, "Me consultaron espacio libre. Devolviendo 4096...");
+                int espacio_mock = 4096;
+                send(socket_cliente, &espacio_mock, sizeof(int), 0);
+                break;
+
+ // todavia no           case LEER_MEMORIA:
+            case ESCRIBIR_MEMORIA:
+                log_info(logger, "Petición de lectura/escritura recibida. Respondiendo OK...");
+                int ok = 1;
+                send(socket_cliente, &ok, sizeof(int), 0);
+                break;
+
+            case MENSAJE:
+                recibir_mensaje(socket_cliente);
+                break;
+
+            default:
+                log_warning(logger, "Operación desconocida o no implementada: %d", cod_op);
+                break;
+        }
+    }
+    
+    log_warning(logger, "El cliente %s se desconectó.", tipo_cliente);
 }

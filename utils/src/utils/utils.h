@@ -9,15 +9,28 @@
 #include<string.h>
 #include<assert.h>
 #include <pthread.h>
+#include <commons/collections/queue.h>
+#include <semaphore.h>
 
 extern t_log* logger;
 
 // Estructuras para manejo de paquetes
+/*
 typedef enum {
     MENSAJE,
     PAQUETE
 } op_code;
-
+*/
+typedef enum {
+    MENSAJE,
+    PAQUETE,
+    INICIAR_PROCESO, 
+    CORRUPCION_MEMORIA, 
+    PEDIR_INSTRUCCIONES,
+    CONSULTAR_ESPACIO_LIBRE,
+    LEER_MEMORIA,
+    ESCRIBIR_MEMORIA
+} op_code;
 typedef struct {
     int size;
     void* stream;
@@ -49,3 +62,4 @@ void recibir_mensaje(int socket_cliente);
 t_list* recibir_paquete(int socket_cliente);
 void* manejar_cliente(void*args);
 void aceptar_conexiones(int socket_servidor);
+void atender_cliente(int socket_cliente, char* tipo_cliente);
