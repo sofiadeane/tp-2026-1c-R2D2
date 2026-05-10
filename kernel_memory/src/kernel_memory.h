@@ -1,5 +1,5 @@
-#ifndef KERNEL_MEMORY_H
-#define KERNEL_MEMORY_H
+#ifndef KERNEL_MEMORY_H_
+#define KERNEL_MEMORY_H_
 
 #include <utils/hello.h>
 #include <pthread.h>

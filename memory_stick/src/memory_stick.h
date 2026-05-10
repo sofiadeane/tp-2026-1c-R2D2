@@ -1,22 +1,18 @@
 #ifndef MEMORY_STICK_H
 #define MEMORY_STICK_H
 
-#include<stdio.h>
-#include<stdlib.h>
-#include<commons/log.h>
-#include<commons/string.h>
-#include<commons/config.h>
-#include<readline/readline.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <commons/log.h>
+#include <commons/string.h>
+#include <commons/config.h>
 
-#include "utils_client.h"
-#include "utils_server.h"
+#include <utils/utils.h>
 
+void obtener_config();
 t_log* iniciar_logger(void);
-t_config* iniciar_config(void);
-void leer_consola(t_log* logger);
-void paquete(int conexion);
 void terminar_programa(int conexion, t_log* logger, t_config* config);
-
-void iterator(char* value);
+void* manejar_cliente(void* args);
+void aceptar_conexiones(int socket_servidor);
 
 #endif

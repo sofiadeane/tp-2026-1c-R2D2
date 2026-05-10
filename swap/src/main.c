@@ -3,19 +3,20 @@
 t_config* config;
 t_log* logger;
 t_log_level log_level;
-char* ip_kernel;
-char* puerto_kernel;
+char* ip_kernelmem;
+char* puerto_kernelmem;
 int socket_kmem;
 
 int main(int argc, char* argv[]) {
     saludar("swap");
-    ObtenerConfig();
+    obtener_config();
 
     logger = log_create("swap.log","SWAP", true, log_level);
 
-    socket_kmem = crear_conexion(ip_kernel, puerto_kernel);
+
+    socket_kmem = crear_conexion(ip_kernelmem, puerto_kernelmem);
     if(socket_kmem == -1){
-    log_error(logger, "No se pudo conectar al kernel");
+    log_error(logger, "No se pudo conectar al Kernel Memory en %s:%s", ip_kernelmem, puerto_kernelmem);
     return EXIT_FAILURE;
     }
 
@@ -44,8 +45,7 @@ int main(int argc, char* argv[]) {
 
 void obtener_config(){
     config = config_create("swap.config");
-    ip_kernel = config_get_string_value(config, "IP_KERNEL");
-    puerto_kernel = config_get_int_value(config, "PUERTO_KERNEL");
+    ip_kernelmem = config_get_string_value(config, "IP_KMEM");
+    puerto_kernelmem = config_get_string_value(config, "PUERTO_KMEM");
     log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
 }
-
