@@ -47,11 +47,6 @@ void atender_sleep(int tiempo_ms) {
 
 
 int main(int argc, char* argv[]) {
-<<<<<<< HEAD
-=======
-    saludar("io");
-    obtener_config();
->>>>>>> 2a1287b35b278b742eb29a066810e9d5214ce6ef
 
     logger = log_create("io.log", "IO", true, log_level);
     saludar("io");
@@ -83,7 +78,6 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-<<<<<<< HEAD
     while (1) { // Es para que no salga del loop, IO tiene que escuchar siempre
         // Esperar petición del Kernel Scheduler (bloquea hasta que llegue algo)
         int pid;
@@ -124,12 +118,6 @@ int main(int argc, char* argv[]) {
 
         peticion = 0;
     }
-=======
-    
-
-    return 0;
-}
->>>>>>> 2a1287b35b278b742eb29a066810e9d5214ce6ef
 
 void obtener_config() {
     config = config_create("io.config");
