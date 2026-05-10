@@ -6,12 +6,52 @@ t_log_level log_level;
 char* ip_kernel;
 char* puerto_kernel;
 int socket_ksch;
+int peticion = 0;
+
+
+int longitud = 0;
+string mensaje = "";
+
+void atender_stdin(int pid, string mensaje) {
+    char* buffer = malloc(longitud + 1);
+        memset(buffer, '\0', longitud + 1);
+
+        log_info(logger, "## PID: %d - Ingrese %d caracteres:", peticion, longitud);
+
+        char input[4096];
+        if (fgets(input, sizeof(input), stdin) != NULL) {
+            int len = strlen(input);
+            if (len > 0 && input[len - 1] == '\n') {
+                input[len - 1] = '\0';
+                len--;
+            }
+            int a_copiar = len < longitud ? len : longitud;
+            memcpy(buffer, input, a_copiar);
+        }
+
+        send(socket_ksch, buffer, longitud, 0);
+        free(buffer);
+};
+
+void atender_stdout(char* mensajeSalida, int tamanio) {
+    log_info(logger, "## PID: %d - %s", peticion, mensajeSalida);
+    printf("%s\n", mensajeSalida);
+}
+
+
+void atender_sleep(int tiempo_ms) {
+    log_info(logger, "## PID: %d - Haciendo sleep por %d milisegundos.", peticion, tiempo_ms);
+    usleep(tiempo_ms * 1000);
+}
+
+
 
 int main(int argc, char* argv[]) {
-    saludar("io");
-    ObtenerConfig();
 
     logger = log_create("io.log", "IO", true, log_level);
+    saludar("io");
+    obtener_config();
+
 
     socket_ksch = crear_conexion(ip_kernel, puerto_kernel);
     if (socket_ksch == -1) {
@@ -38,8 +78,46 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    return 0;
-}
+    while (1) { // Es para que no salga del loop, IO tiene que escuchar siempre
+        // Esperar petición del Kernel Scheduler (bloquea hasta que llegue algo)
+        int pid;
+        if (recv(socket_ksch, &pid, sizeof(int), MSG_WAITALL) <= 0) {
+            log_error(logger, "Conexion con Kernel Scheduler perdida");
+            break;
+        }
+
+        peticion = pid;
+        log_info(logger, "## PID: %d - Inicio de IO", peticion);
+
+        // Recibir parámetros y atender según tipo
+        if (strcmp(tipo_io, "STDIN") == 0) {
+            int longitud;
+            recv(socket_ksch, &longitud, sizeof(int), MSG_WAITALL);
+            atender_stdin(longitud);
+
+        } else if (strcmp(tipo_io, "STDOUT") == 0) {
+            int tamanio;
+            recv(socket_ksch, &tamanio, sizeof(int), MSG_WAITALL);
+            char* mensaje = malloc(tamanio + 1);
+            recv(socket_ksch, mensaje, tamanio, MSG_WAITALL);
+            mensaje[tamanio] = '\0';
+            atender_stdout(mensaje, tamanio);
+            free(mensaje);
+
+        } else if (strcmp(tipo_io, "SLEEP") == 0) {
+            int tiempo_ms;
+            recv(socket_ksch, &tiempo_ms, sizeof(int), MSG_WAITALL);
+            atender_sleep(tiempo_ms);
+        }
+
+        log_info(logger, "## PID: %d - Fin de IO", peticion);
+
+        // Confirmar al Kernel que terminó
+        int ok = 1;
+        send(socket_ksch, &ok, sizeof(int), 0);
+
+        peticion = 0;
+    }
 
 void obtener_config() {
     config = config_create("io.config");
