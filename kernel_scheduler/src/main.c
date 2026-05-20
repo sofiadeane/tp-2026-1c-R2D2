@@ -1,6 +1,7 @@
 #include <scheduler.h>
 #include <stdlib.h> // Para EXIT_FAILURE
 #include <stdio.h>
+#include <commons/collections/dictionary.h>
 
 // para levantar el modulo haces make y despues le pasas "./bin/kernel_scheduler ./src/scheduler.config /home/utnso/plug-n-pray-pruebas/proceso_cero.txt"
 
@@ -21,6 +22,10 @@ t_queue* cola_ready;
 pthread_mutex_t mutex_new;
 pthread_mutex_t mutex_ready;
 sem_t sem_procesos_en_new;
+
+//para io
+t_list* lista_modulos_io;       // lista de t_io_modulo*
+pthread_mutex_t mutex_lista_io; 
 /*
 void obtener_config(){
     config = config_create("src/scheduler.config");
@@ -139,6 +144,10 @@ int main(int argc, char* argv[]){
     socket_kernel_memory = crear_conexion(ip_kernel_memory, puerto_kernel_memory);
     verificar_conexion(socket_kernel_memory);
 
+    lista_modulos_io = list_create();
+    pthread_mutex_init(&mutex_lista_io, NULL);
+    al_conectarse_nuevo_io = registrar_modulo_io;
+    
     cola_new = queue_create();
     cola_ready = queue_create();
     pthread_mutex_init(&mutex_new, NULL);
@@ -160,11 +169,123 @@ int main(int argc, char* argv[]){
     return 0;
 }
 
+t_io_modulo* buscar_modulo_io(char* nombre) {
+    pthread_mutex_lock(&mutex_lista_io);
+    t_io_modulo* resultado = NULL;
+    for (int i = 0; i < list_size(lista_modulos_io); i++) {
+        t_io_modulo* mod = list_get(lista_modulos_io, i);
+        if (strcmp(mod->nombre, nombre) == 0) {
+            resultado = mod;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&mutex_lista_io);
+    return resultado;
+}
 
-typedef struct {
-    int socket;
-    char* tipo;  // "CPU", "IO", "PROCESO", etc.
-    int id;      // Para identificar CPUs o procesos
-} t_cliente_scheduler;
+// Hilo dedicado a cada módulo IO.
+// Espera a que haya trabajo (semáforo), lo despacha al módulo,
+// espera que termine (recibir_operacion, igual que atender_cliente),
+// y devuelve el proceso a READY.
+void* hilo_escucha_io(void* arg) {
+    t_io_modulo* mod = (t_io_modulo*)arg;
 
+    while (1) {
+        sem_wait(&mod->semaforo);  // bloquea hasta que haya un pedido listo
+
+        pthread_mutex_lock(&mod->mutex);
+        t_io_pedido* pedido = queue_pop(mod->cola);
+        mod->pcb_actual = pedido->pcb;
+        pthread_mutex_unlock(&mod->mutex);
+
+        // enviar el pedido al módulo IO por su socket
+        int pid = (int)pedido->pcb->pid;
+        send(mod->socket, &pid, sizeof(int), 0);
+
+        int tipo_len = strlen(pedido->tipo) + 1;
+        send(mod->socket, &tipo_len, sizeof(int), 0);
+        send(mod->socket, pedido->tipo, tipo_len, 0);
+
+        if (strcmp(pedido->tipo, "SLEEP") == 0) {
+            send(mod->socket, &pedido->param_int, sizeof(int), 0);
+        } else if (strcmp(pedido->tipo, "STDIN") == 0) {
+            send(mod->socket, &pedido->param_int, sizeof(int), 0);
+        } else if (strcmp(pedido->tipo, "STDOUT") == 0) {
+            send(mod->socket, &pedido->param_int, sizeof(int), 0);
+            send(mod->socket, pedido->param_str, pedido->param_int, 0);
+            free(pedido->param_str);
+        }
+        free(pedido);
+
+        // esperar que el módulo IO avise que terminó
+        // recibir_operacion es la misma función que usa atender_cliente
+        int resultado = recibir_operacion(mod->socket);
+        if (resultado <= 0) {
+            log_error(logger, "## IO '%s' se desconecto", mod->nombre);
+            break;
+        }
+
+        log_info(logger, "## IO '%s' termino su tarea", mod->nombre);
+
+        pthread_mutex_lock(&mod->mutex);
+        t_pcb* terminado = mod->pcb_actual;
+        mod->pcb_actual = NULL;
+        // si hay más procesos esperando, señalamos para el próximo ciclo
+        if (!queue_is_empty(mod->cola)) {
+            sem_post(&mod->semaforo);
+        }
+        pthread_mutex_unlock(&mod->mutex);
+
+        if (terminado != NULL) {
+            terminado->estado = READY;
+            pthread_mutex_lock(&mutex_ready);
+            queue_push(cola_ready, terminado);
+            pthread_mutex_unlock(&mutex_ready);
+            log_info(logger, "## (%d) Pasa del estado BLOCK al estado READY", terminado->pid);
+        }
+    }
+
+    return NULL;
+}
+
+void registrar_modulo_io(int socket, char* nombre) {
+    t_io_modulo* mod = malloc(sizeof(t_io_modulo));
+    strncpy(mod->nombre, nombre, sizeof(mod->nombre) - 1);
+    mod->nombre[sizeof(mod->nombre) - 1] = '\0';
+    mod->socket = socket;
+    mod->cola = queue_create();
+    pthread_mutex_init(&mod->mutex, NULL);
+    sem_init(&mod->semaforo, 0, 0);  // empieza en 0: sin trabajo pendiente
+    mod->pcb_actual = NULL;
+
+    pthread_mutex_lock(&mutex_lista_io);
+    list_add(lista_modulos_io, mod);
+    pthread_mutex_unlock(&mutex_lista_io);
+
+    log_info(logger, "## IO '%s' registrado (socket %d)", nombre, socket);
+
+    pthread_t hilo;
+    pthread_create(&hilo, NULL, hilo_escucha_io, mod);
+    pthread_detach(hilo);
+}
+
+void bloqueado_por_irse_a_io(t_pcb* pcb, char* nombre_io, t_io_pedido* pedido) {
+    pcb->estado = BLOCK;
+    pedido->pcb = pcb;
+    log_info(logger, "## (%d) Pasa del estado EXEC al estado BLOCK", pcb->pid);
+
+    t_io_modulo* mod = buscar_modulo_io(nombre_io);
+    if (mod == NULL) {
+        log_error(logger, "## IO '%s' no esta conectado", nombre_io);
+        return;
+    }
+
+    pthread_mutex_lock(&mod->mutex);
+    queue_push(mod->cola, pedido);
+    // si el módulo está libre, señalamos para que el hilo lo atienda ahora mismo
+    if (mod->pcb_actual == NULL) {
+        sem_post(&mod->semaforo);
+    }
+    pthread_mutex_unlock(&mod->mutex);
+}
 
