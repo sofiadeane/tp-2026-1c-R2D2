@@ -1,6 +1,9 @@
 #include <scheduler.h>
 #include <stdlib.h> // Para EXIT_FAILURE
 #include <stdio.h>
+#include <commons/collections/queue.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <commons/collections/dictionary.h>
 
 // para levantar el modulo haces make y despues le pasas "./bin/kernel_scheduler ./src/scheduler.config /home/utnso/plug-n-pray-pruebas/proceso_cero.txt"
@@ -19,9 +22,30 @@ char* path_proceso_inicial;
 
 t_queue* cola_new;
 t_queue* cola_ready;
+
 pthread_mutex_t mutex_new;
 pthread_mutex_t mutex_ready;
 sem_t sem_procesos_en_new;
+
+
+sem_t sem_procesos_en_ready;
+
+char* algoritmo_planificacion; // "FIFO" o "RR"
+int rr_quantum;
+
+t_cpu* obtener_proxima_cpu_libre();
+
+void enviar_pcb_a_cpu(t_cpu* cpu, t_pcb* pcb);
+
+void iniciar_hilo_quantum(t_pcb* pcb, t_cpu* cpu);
+
+void* controlador_quantum(void* arg);
+
+void enviar_interrupcion(int socket_cpu);
+
+bool proceso_sigue_en_ejecucion(int pid){
+    return true; 
+}
 
 //para io
 t_list* lista_modulos_io;       // lista de t_io_modulo*
@@ -97,8 +121,86 @@ void* hilo_planificador_largo_plazo(void* arg) {
         pthread_mutex_unlock(&mutex_ready);
 
         log_info(logger, "## (%d) Pasa del estado NEW al estado READY", pcb->pid);
+
+        sem_post(&sem_procesos_en_ready);
     }
     return NULL;
+}
+
+void* hilo_planificador_corto_plazo(void* arg) {
+    while (1) {
+        sem_wait(&sem_procesos_en_ready);
+        sem_wait(&sem_cpus_libres);
+
+        pthread_mutex_lock(&mutex_ready);
+
+        t_pcb* pcb_a_ejecutar = NULL;
+        
+        if (strcmp(algoritmo_planificacion, "FIFO") == 0) {
+            pcb_a_ejecutar = queue_pop(cola_ready);
+        } else if (strcmp(algoritmo_planificacion, "RR") == 0) {
+            pcb_a_ejecutar = queue_pop(cola_ready);
+        }
+        
+        pthread_mutex_unlock(&mutex_ready);
+
+        if(pcb_a_ejecutar == NULL){
+            sem_post(&sem_procesos_en_ready);
+            sem_post(&sem_cpus_libres);
+            continue;
+        }
+
+
+        pcb_a_ejecutar->estado = EXEC;
+        pcb_a_ejecutar->tiempo_inicio_exec = time(NULL);
+        log_info(logger, "## (%d) Pasa del estado READY al estado EXEC", pcb_a_ejecutar->pid);
+
+
+        t_cpu* cpu_libre = obtener_proxima_cpu_libre(); 
+        pcb_a_ejecutar->socket_cpu_asignada = cpu_libre->socket;
+        
+
+        enviar_pcb_a_cpu(cpu_libre, pcb_a_ejecutar);
+
+
+        if (strcmp(algoritmo_planificacion, "RR") == 0) {
+            iniciar_hilo_quantum(pcb_a_ejecutar, cpu_libre);
+        }
+    }
+    return NULL;
+}
+
+t_cpu* obtener_proxima_cpu_libre() {
+    pthread_mutex_lock(&mutex_cpus);
+
+    for(int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu* cpu = list_get(cpus_conectadas, i);
+        if(cpu->libre) {
+            cpu->libre = false;
+            pthread_mutex_unlock(&mutex_cpus);
+            return cpu;
+        }
+    }
+
+    pthread_mutex_unlock(&mutex_cpus);
+
+    return NULL;
+}
+
+void enviar_pcb_a_cpu(t_cpu* cpu, t_pcb* pcb) {
+    pcb->cpu_socket = cpu->socket;
+
+    t_paquete* paquete = crear_paquete();
+
+    paquete->codigo_operacion = EJECUTAR_PROCESO;
+
+    agregar_a_paquete(paquete, &(pcb->pid), sizeof(uint32_t));
+    agregar_a_paquete(paquete, &(pcb->program_counter), sizeof(uint32_t));
+    agregar_a_paquete(paquete, &(pcb->prioridad), sizeof(int));
+
+    enviar_paquete(paquete, cpu->socket);
+
+    eliminar_paquete(paquete);
 }
 
 void crear_proceso_inicial(char* path) {
@@ -123,7 +225,85 @@ void crear_proceso_inicial(char* path) {
 
     sem_post(&sem_procesos_en_new); 
 }
+void* controlador_quantum(void* arg) {
+    t_quantum_args* args = (t_quantum_args*)arg;
+    
+    usleep(rr_quantum * 1000);
 
+    if (proceso_sigue_en_ejecucion(args->pid)) {
+        log_info(logger, "## (%d) - Desalojado por fin de quantum", args->pid);
+        enviar_interrupcion(args->cpu_socket);
+    }
+
+    free(args);
+    return NULL;
+}
+
+void iniciar_hilo_quantum(t_pcb* pcb, t_cpu* cpu) {
+    pthread_t thread_quantum;
+    t_quantum_args* args = malloc(sizeof(t_quantum_args));
+    args->pid = pcb->pid;
+    args->cpu_socket = cpu->socket;
+    
+    pthread_create(&thread_quantum, NULL, controlador_quantum, (void*)args);
+    pthread_detach(thread_quantum);
+}
+
+
+void enviar_interrupcion(int socket_cpu) {
+    op_code codigo = INTERRUPCION;
+    send(socket_cpu, &codigo, sizeof(op_code), 0);
+}
+
+void desalojo_por_compactacion(t_pcb* pcb) {
+    pthread_mutex_lock(&mutex_ready);
+    list_add_in_index(cola_ready->elements, 0, pcb);
+    pthread_mutex_unlock(&mutex_ready);
+    
+    pcb->estado = READY;
+    sem_post(&sem_procesos_en_ready);
+}
+
+void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
+    pthread_mutex_lock(&mutex_cpus);
+
+    for(int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu* cpu = list_get(cpus_conectadas, i);
+        if(cpu->socket == pcb_actualizado->cpu_socket) {
+            cpu->libre = true;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&mutex_cpus);
+
+    sem_post(&sem_cpus_libres);
+
+    switch(motivo) {
+        case INTERRUPCION:
+            pcb_actualizado->estado = READY;
+            
+            pthread_mutex_lock(&mutex_ready);
+            queue_push(cola_ready, pcb_actualizado);
+            pthread_mutex_unlock(&mutex_ready);
+            
+            sem_post(&sem_procesos_en_ready);
+            log_info(logger,"## (%d) - Desalojado por fin de quantum", pcb_actualizado->pid);
+            break;
+
+        case FIN_PROCESO:
+            // Lógica para EXIT 
+            break;
+            
+        case SYSCALL:
+            // Lógica para BLOCK...
+            break;
+        
+        default:
+            log_warning(logger, "Motivo desconocido: %d", motivo);
+            break;
+    }
+}
 
 int main(int argc, char* argv[]){
     if (argc < 3) {
@@ -150,6 +330,9 @@ int main(int argc, char* argv[]){
     
     cola_new = queue_create();
     cola_ready = queue_create();
+    cpus_conectadas = list_create();
+    pthread_mutex_init(&mutex_cpus, NULL);
+
     pthread_mutex_init(&mutex_new, NULL);
     pthread_mutex_init(&mutex_ready, NULL);
     sem_init(&sem_procesos_en_new, 0, 0);
@@ -161,6 +344,16 @@ int main(int argc, char* argv[]){
     pthread_t hilo_largo_plazo;
     pthread_create(&hilo_largo_plazo, NULL, hilo_planificador_largo_plazo, NULL);
     pthread_detach(hilo_largo_plazo);
+
+    algoritmo_planificacion = config_get_string_value(config, "PLANIFICATION_ALGORITHM");
+    rr_quantum = config_get_int_value(config, "RR_QUANTUM");
+
+    sem_init(&sem_procesos_en_ready, 0, 0);
+    sem_init(&sem_cpus_libres, 0, 0);
+    
+    pthread_t hilo_corto;
+    pthread_create(&hilo_corto, NULL, hilo_planificador_corto_plazo, NULL);
+    pthread_detach(hilo_corto);
 
     crear_proceso_inicial(path_proceso_inicial);
 

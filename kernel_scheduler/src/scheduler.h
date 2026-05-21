@@ -19,9 +19,23 @@ typedef struct {
     uint32_t pid;
     t_estado estado;
     int prioridad;
+    uint32_t program_counter;
+    int socket_cpu_asignada;
+    time_t tiempo_inicio_exec;
+    uint32_t tiempo_ejecucion;
+    time_t tiempo_entrada_block;
+    int cpu_socket;
     // falta agregar cosas
 } t_pcb;
 
+
+
+typedef struct {
+    int pid;
+    int cpu_socket;
+} t_quantum_args;
+
+t_cpu* obtener_proxima_cpu_libre();
 // Representa un pedido de IO de un proceso
 typedef struct {
     t_pcb* pcb;         // el proceso que quiere hacer IO

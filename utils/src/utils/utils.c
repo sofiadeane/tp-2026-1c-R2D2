@@ -1,6 +1,10 @@
 #include "../utils/utils.h"
 #include "../utils/hello.h"
 
+t_list* cpus_conectadas = NULL;
+sem_t sem_cpus_libres;
+pthread_mutex_t mutex_cpus = PTHREAD_MUTEX_INITIALIZER;
+
 int crear_conexion(char *ip, char* puerto)
 {
 	struct addrinfo hints;
@@ -312,6 +316,19 @@ void aceptar_conexiones(int socket_servidor) {
             case CPU:
                 strcpy(nuevo_cliente->tipo, "CPU");
                 recv(socket_cliente, &nuevo_cliente->id, sizeof(int), 0);
+                t_cpu* nueva_cpu = malloc(sizeof(t_cpu));
+
+                nueva_cpu->id = nuevo_cliente->id;
+                nueva_cpu->socket = socket_cliente;
+                nueva_cpu->libre = true;
+
+                pthread_mutex_lock(&mutex_cpus);
+
+                list_add(cpus_conectadas, nueva_cpu);
+
+                pthread_mutex_unlock(&mutex_cpus);
+
+                sem_post(&sem_cpus_libres);
                 break;
             case KS:
                 strcpy(nuevo_cliente->tipo, "KERNEL");
