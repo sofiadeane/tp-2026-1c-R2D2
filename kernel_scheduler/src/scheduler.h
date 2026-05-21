@@ -40,6 +40,25 @@ typedef struct {
     sem_t semaforo;           // señala que hay trabajo pendiente para este módulo
 } t_io_modulo;
 
+// Representa un mutex del sistema
+// estructura: nombre -> { quien lo tiene, quienes esperan }
+typedef struct {
+    char nombre[64];
+    bool libre;                    // true = nadie lo tiene tomado
+    uint32_t pid_owner;            // PID del proceso que lo tomo (0 si libre)
+    t_queue* cola_bloqueados;      // procesos esperando este mutex, en orden de llegada
+    pthread_mutex_t mutex_interno; // para que solo un hilo a la vez modifique este struct
+} t_mutex_simulado;
+
+// lista de todos los mutex del sistema (se carga desde config al arrancar)
+extern t_list* lista_mutexes;
+extern pthread_mutex_t mutex_lista_mutexes;
+
+// lista de todos los PCBs vivos
+// necesaria para encontrar el PCB por PID cuando llega un MUTEX_LOCK de la CPU
+extern t_list* lista_todos_pcb;
+extern pthread_mutex_t mutex_lista_todos_pcb;
+
 void obtener_config();
 void verificar_conexion(int socket);
 void aceptar_conexiones(int socket_servidor);
@@ -47,6 +66,14 @@ void aceptar_conexiones(int socket_servidor);
 t_io_modulo* buscar_modulo_io(char* nombre);
 void registrar_modulo_io(int socket, char* nombre);
 void bloqueado_por_irse_a_io(t_pcb* pcb, char* nombre_io, t_io_pedido* pedido);
+
+// funciones de mutex
+t_mutex_simulado* buscar_mutex(const char* nombre);
+t_pcb* buscar_pcb_por_pid(uint32_t pid);
+void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex);
+void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex);
+void manejar_op_cpu(int socket, int op_code); // recibe la op de CPU y llama a lock o unlock
+void escuchar_conexiones();   // loop propio del scheduler, reemplaza aceptar_conexiones de utils
 
 
 #endif
