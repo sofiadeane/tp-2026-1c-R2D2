@@ -7,12 +7,10 @@ char* ip_kernel;
 char* puerto_kernel;
 int socket_ksch;
 int peticion = 0;
+char* tipo_io; 
 
 
-int longitud = 0;
-string mensaje = "";
-
-void atender_stdin(int pid, string mensaje) {
+void atender_stdin(int longitud) { 
     char* buffer = malloc(longitud + 1);
         memset(buffer, '\0', longitud + 1);
 
@@ -47,10 +45,11 @@ void atender_sleep(int tiempo_ms) {
 
 
 int main(int argc, char* argv[]) {
+    tipo_io = argv[2]; 
 
-    logger = log_create("io.log", "IO", true, log_level);
     saludar("io");
-    obtener_config();
+    obtener_config(argv[1]); 
+    logger = log_create("io.log", "IO", true, log_level); 
 
 
     socket_ksch = crear_conexion(ip_kernel, puerto_kernel);
@@ -59,9 +58,9 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    log_info(logger, "Conectado al kernel scheduler");
+    log_info(logger, "## Conectado a Kernel Scheduler"); 
 
-    // Enviar tipo de modulo y esperar confirmacion del scheduler
+    // enviar tipo de modulo y esperar confirmacion del scheduler
     t_modulo mi_tipo = IO;
     if (send(socket_ksch, &mi_tipo, sizeof(int), 0) == -1) {
         log_error(logger, "Error al enviar identificacion al scheduler");
@@ -78,8 +77,8 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    while (1) { // Es para que no salga del loop, IO tiene que escuchar siempre
-        // Esperar petición del Kernel Scheduler (bloquea hasta que llegue algo)
+    while (1) { // loop infinito
+        // esperar petición del Kernel Scheduler
         int pid;
         if (recv(socket_ksch, &pid, sizeof(int), MSG_WAITALL) <= 0) {
             log_error(logger, "Conexion con Kernel Scheduler perdida");
@@ -89,7 +88,7 @@ int main(int argc, char* argv[]) {
         peticion = pid;
         log_info(logger, "## PID: %d - Inicio de IO", peticion);
 
-        // Recibir parámetros y atender según tipo
+        // recibir parámetros y atender según tipo
         if (strcmp(tipo_io, "STDIN") == 0) {
             int longitud;
             recv(socket_ksch, &longitud, sizeof(int), MSG_WAITALL);
@@ -112,15 +111,18 @@ int main(int argc, char* argv[]) {
 
         log_info(logger, "## PID: %d - Fin de IO", peticion);
 
-        // Confirmar al Kernel que terminó
+        // confirmar al Kernel que terminó
         int ok = 1;
         send(socket_ksch, &ok, sizeof(int), 0);
 
         peticion = 0;
     }
 
-void obtener_config() {
-    config = config_create("io.config");
+    return EXIT_SUCCESS; 
+}
+
+void obtener_config(char* path_config) { 
+    config = config_create(path_config); 
     ip_kernel = config_get_string_value(config, "IP_KERNEL");
     puerto_kernel = config_get_string_value(config, "PUERTO_KERNEL");
     log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));

@@ -1,5 +1,6 @@
 #include <utils/hello.h>
 #include "cpu.h"
+#include <stdbool.h>
 
 t_config* config;
 t_log* logger;
@@ -17,16 +18,294 @@ char* ip_memorystick;
 char* puerto_memorystick;
 int socket_memorystick;
 
+char* puerto_kinterrupt;
+int socket_interrupt;
+volatile int hay_interrupcion = 0;
+
 int cpu_id;
+
+
+uint32_t leer_reg(t_registros_cpu* ctx, char* nombre) {
+    if (strcmp(nombre, "PC") == 0)  return ctx->pc;
+    if (strcmp(nombre, "AX") == 0)  return ctx->ax;
+    if (strcmp(nombre, "BX") == 0)  return ctx->bx;
+    if (strcmp(nombre, "CX") == 0)  return ctx->cx;
+    if (strcmp(nombre, "DX") == 0)  return ctx->dx;
+    if (strcmp(nombre, "EAX") == 0) return ctx->eax;
+    if (strcmp(nombre, "EBX") == 0) return ctx->ebx;
+    if (strcmp(nombre, "ECX") == 0) return ctx->ecx;
+    if (strcmp(nombre, "EDX") == 0) return ctx->edx;
+    if (strcmp(nombre, "SI") == 0)  return ctx->si;
+    if (strcmp(nombre, "DI") == 0)  return ctx->di;
+    return 0;
+}
+
+void escribir_reg(t_registros_cpu* ctx, char* nombre, uint32_t valor) {
+    if (strcmp(nombre, "PC") == 0)  { ctx->pc  = valor; return; }
+    if (strcmp(nombre, "AX") == 0)  { ctx->ax  = (uint8_t)valor; return; }
+    if (strcmp(nombre, "BX") == 0)  { ctx->bx  = (uint8_t)valor; return; }
+    if (strcmp(nombre, "CX") == 0)  { ctx->cx  = (uint8_t)valor; return; }
+    if (strcmp(nombre, "DX") == 0)  { ctx->dx  = (uint8_t)valor; return; }
+    if (strcmp(nombre, "EAX") == 0) { ctx->eax = valor; return; }
+    if (strcmp(nombre, "EBX") == 0) { ctx->ebx = valor; return; }
+    if (strcmp(nombre, "ECX") == 0) { ctx->ecx = valor; return; }
+    if (strcmp(nombre, "EDX") == 0) { ctx->edx = valor; return; }
+    if (strcmp(nombre, "SI") == 0)  { ctx->si  = valor; return; }
+    if (strcmp(nombre, "DI") == 0)  { ctx->di  = valor; return; }
+}
+
+
+void* escuchar_interrupciones(void* arg) {
+    while (1) {
+        op_code cod = recibir_operacion(socket_interrupt);
+        if (cod == -1) break;
+        if (cod == INTERRUPCION) hay_interrupcion = 1;
+    }
+    return NULL;
+}
+
+void ciclo_cpu(void) {
+    while (1) { // ciclo infinito
+        op_code codigo_operacion = recibir_operacion(socket_kscheduler);
+        if (codigo_operacion == -1) break;  
+        if (codigo_operacion != EJECUTAR_PROCESO) continue; 
+
+        // recibir el PID
+        t_list* lista_completa = recibir_paquete(socket_kscheduler);
+        int pid = *(int*)list_get(lista_completa, 0); 
+        list_destroy_and_destroy_elements(lista_completa, free);
+
+        // pedir contexto a KM
+        t_registros_cpu contexto = pedir_contexto(pid);
+
+        hay_interrupcion = 0;
+        bool seguir_ejecutando = true;
+        bool guardar_al_salir = true;
+        while (seguir_ejecutando) {
+        char* instruccion = fetch(pid, contexto.pc);
+
+        // decode
+        char** partes = string_split(instruccion, " ");
+
+        // execute
+        bool pc_modificado = false;
+
+        char* params = instruccion + strlen(partes[0]);
+        if (*params == ' ') params++;
+        log_info(logger, "## PID: %d - Ejecutando: %s - %s", pid, partes[0], params);
+
+        if (strcmp(partes[0], "NOOP") == 0) {
+
+
+        } else if (strcmp(partes[0], "SET") == 0) {
+            escribir_reg(&contexto, partes[1], atoi(partes[2]));
+            if (strcmp(partes[1], "PC") == 0) pc_modificado = true;
+
+        } else if (strcmp(partes[0], "SUM") == 0) {
+            uint32_t resultado = leer_reg(&contexto, partes[1]) + leer_reg(&contexto, partes[2]);
+            escribir_reg(&contexto, partes[1], resultado);
+
+        } else if (strcmp(partes[0], "SUB") == 0) {
+            uint32_t resultado = leer_reg(&contexto, partes[1]) - leer_reg(&contexto, partes[2]);
+            escribir_reg(&contexto, partes[1], resultado);
+
+        } else if (strcmp(partes[0], "JNZ") == 0) {
+            if (leer_reg(&contexto, partes[1]) != 0) {
+                contexto.pc = atoi(partes[2]);
+                pc_modificado = true;
+            }
+
+        } else if (strcmp(partes[0], "SLEEP") == 0) {
+            int tiempo = atoi(partes[1]);
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = SYSCALL;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            agregar_a_paquete(p, "SLEEP", strlen("SLEEP") + 1);
+            agregar_a_paquete(p, &tiempo, sizeof(int));
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+            seguir_ejecutando = false;
+
+        } else if (strcmp(partes[0], "STDIN") == 0) {
+            uint32_t dir_logica = leer_reg(&contexto, partes[1]);
+            uint32_t tam = leer_reg(&contexto, partes[2]);
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = SYSCALL;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            agregar_a_paquete(p, "STDIN", strlen("STDIN") + 1);
+            agregar_a_paquete(p, &dir_logica, sizeof(uint32_t));
+            agregar_a_paquete(p, &tam, sizeof(uint32_t));
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+            seguir_ejecutando = false;
+
+        } else if (strcmp(partes[0], "STDOUT") == 0) {
+            uint32_t dir_logica = leer_reg(&contexto, partes[1]);
+            uint32_t tam = leer_reg(&contexto, partes[2]);
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = SYSCALL;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            agregar_a_paquete(p, "STDOUT", strlen("STDOUT") + 1);
+            agregar_a_paquete(p, &dir_logica, sizeof(uint32_t));
+            agregar_a_paquete(p, &tam, sizeof(uint32_t));
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+            seguir_ejecutando = false;
+
+        } else if (strcmp(partes[0], "MUTEX_CREATE") == 0) {
+            int len = strlen(partes[1]) + 1;
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = SYSCALL;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            agregar_a_paquete(p, "MUTEX_CREATE", strlen("MUTEX_CREATE") + 1);
+            agregar_a_paquete(p, partes[1], len);
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+            seguir_ejecutando = false;
+
+        } else if (strcmp(partes[0], "MUTEX_LOCK") == 0) {
+            int len = strlen(partes[1]) + 1;
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = SYSCALL;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            agregar_a_paquete(p, "MUTEX_LOCK", strlen("MUTEX_LOCK") + 1);
+            agregar_a_paquete(p, partes[1], len);
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+            seguir_ejecutando = false;
+
+        } else if (strcmp(partes[0], "MUTEX_UNLOCK") == 0) {
+            int len = strlen(partes[1]) + 1;
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = SYSCALL;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            agregar_a_paquete(p, "MUTEX_UNLOCK", strlen("MUTEX_UNLOCK") + 1);
+            agregar_a_paquete(p, partes[1], len);
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+            seguir_ejecutando = false;
+
+        } else if (strcmp(partes[0], "MEM_ALLOC") == 0) {
+            int id_seg = atoi(partes[1]);
+            int tam = atoi(partes[2]);
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = SYSCALL;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            agregar_a_paquete(p, "MEM_ALLOC", strlen("MEM_ALLOC") + 1);
+            agregar_a_paquete(p, &id_seg, sizeof(int));
+            agregar_a_paquete(p, &tam, sizeof(int));
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+            seguir_ejecutando = false;
+
+        } else if (strcmp(partes[0], "MEM_FREE") == 0) {
+            int id_seg = atoi(partes[1]);
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = SYSCALL;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            agregar_a_paquete(p, "MEM_FREE", strlen("MEM_FREE") + 1);
+            agregar_a_paquete(p, &id_seg, sizeof(int));
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+            seguir_ejecutando = false;
+
+        } else if (strcmp(partes[0], "INIT_PROC") == 0) {
+            int len = strlen(partes[1]) + 1;
+            int prioridad = atoi(partes[2]);
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = SYSCALL;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            agregar_a_paquete(p, "INIT_PROC", strlen("INIT_PROC") + 1);
+            agregar_a_paquete(p, partes[1], len);
+            agregar_a_paquete(p, &prioridad, sizeof(int));
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+            seguir_ejecutando = false;
+
+        } else if (strcmp(partes[0], "EXIT") == 0) {
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = EXIT;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+            seguir_ejecutando = false;
+            guardar_al_salir = false;
+
+        }
+
+        if (!pc_modificado) contexto.pc++;
+        string_array_destroy(partes);
+        free(instruccion);
+        if (hay_interrupcion) {
+            log_info(logger, "## PID: %d - Interrupcion recibida", pid);
+            seguir_ejecutando = false;
+        }
+        }
+
+
+        if (guardar_al_salir) guardar_contexto(pid, &contexto);
+        if (hay_interrupcion) {
+            hay_interrupcion = 0;
+            t_paquete* p = crear_paquete();
+            p->codigo_operacion = READY;
+            agregar_a_paquete(p, &pid, sizeof(int));
+            enviar_paquete(p, socket_kscheduler);
+            eliminar_paquete(p);
+        }
+    }
+}
+
+t_registros_cpu pedir_contexto(int pid) { 
+    // devuelve el contexto del proceso con el PID dado en forma de struct, obteniéndolo del kernel memory
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = PEDIR_CONTEXTO;
+    agregar_a_paquete(paquete, &pid, sizeof(int));
+    enviar_paquete(paquete, socket_kmemory);
+    eliminar_paquete(paquete);
+
+    t_registros_cpu contexto;
+    int tamanio_contexto;
+    void* buffer = recibir_buffer(&tamanio_contexto, socket_kmemory);
+    memcpy(&contexto, buffer, sizeof(t_registros_cpu));
+    free(buffer);
+    return contexto;
+}
+
+void guardar_contexto(int pid, t_registros_cpu* contexto) {
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = GUARDAR_CONTEXTO;
+    agregar_a_paquete(paquete, &pid, sizeof(int));
+    agregar_a_paquete(paquete, contexto, sizeof(t_registros_cpu));
+    enviar_paquete(paquete, socket_kmemory);
+    eliminar_paquete(paquete);
+}
+
+char* fetch(int pid, uint32_t program_counter) {
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = PEDIR_INSTRUCCIONES;
+    agregar_a_paquete(paquete, &pid, sizeof(int));
+    agregar_a_paquete(paquete, &program_counter, sizeof(uint32_t));
+    enviar_paquete(paquete, socket_kmemory);
+    eliminar_paquete(paquete);
+
+    log_info(logger, "## PID: %d - FETCH - Program Counter: %d", pid, program_counter);
+
+    recibir_operacion(socket_kmemory);
+    int size;
+    char* instruccion = recibir_buffer(&size, socket_kmemory);
+    return instruccion;
+}
+
 
 
 int main(int argc, char* argv[]) {
    saludar("cpu");
-   obtener_config();
+   obtener_config(argv[1]);
+   cpu_id = atoi(argv[2]); 
 
    logger = log_create("cpu.log", "CPU", true, log_level);
 
-    // ------------------------- Conexion a Kernel Scheduler -------------------------
+    // conexion a Kernel Scheduler 
    socket_kscheduler = crear_conexion(ip_kscheduler, puerto_kscheduler);
    if (socket_kscheduler == -1) {
        log_error(logger, "No se pudo conectar al kernel scheduler");
@@ -56,7 +335,7 @@ int main(int argc, char* argv[]) {
    }
 
 
-    // ------------------------- Conexion a Kernel Memory -------------------------
+    // conexion a Kernel Memory
    socket_kmemory = crear_conexion(ip_kmemory, puerto_kmemory);
    if (socket_kmemory == -1) {
        log_error(logger, "No se pudo conectar al kernel memory");
@@ -89,7 +368,43 @@ int main(int argc, char* argv[]) {
    }
 
 
-    // ------------------------- Conexion a memory_stick -------------------------
+    // conexion canal de interrupciones (KS)
+   socket_interrupt = crear_conexion(ip_kscheduler, puerto_kinterrupt);
+   if (socket_interrupt == -1) {
+       log_error(logger, "No se pudo conectar al canal de interrupciones");
+       close(socket_kscheduler);
+       close(socket_kmemory);
+       return EXIT_FAILURE;
+   }
+   log_info(logger, "Conectado al canal de interrupciones del kernel scheduler");
+
+   if (send(socket_interrupt, &mi_credencial, sizeof(int), 0) == -1) {
+       log_error(logger, "Error al enviar identificacion al canal de interrupciones");
+       close(socket_kscheduler);
+       close(socket_kmemory);
+       close(socket_interrupt);
+       return EXIT_FAILURE;
+   }
+   if (send(socket_interrupt, &cpu_id, sizeof(int), 0) == -1) {
+       log_error(logger, "Error al enviar cpu_id al canal de interrupciones");
+       close(socket_kscheduler);
+       close(socket_kmemory);
+       close(socket_interrupt);
+       return EXIT_FAILURE;
+   }
+   confirmacion = 0;
+   if (recv(socket_interrupt, &confirmacion, sizeof(int), 0) > 0 && confirmacion == 1) {
+       log_info(logger, "Handshake exitoso con canal de interrupciones");
+   } else {
+       log_error(logger, "Error en handshake del canal de interrupciones");
+       close(socket_kscheduler);
+       close(socket_kmemory);
+       close(socket_interrupt);
+       return EXIT_FAILURE;
+   }
+
+
+    // conexion a memory_stick
    socket_memorystick = crear_conexion(ip_memorystick, puerto_memorystick);
    if (socket_memorystick == -1) {
        log_error(logger, "No se pudo conectar al memory stick");
@@ -125,8 +440,14 @@ int main(int argc, char* argv[]) {
        return EXIT_FAILURE;
    }
 
+   pthread_t hilo_interrupt;
+   pthread_create(&hilo_interrupt, NULL, escuchar_interrupciones, NULL);
+   pthread_detach(hilo_interrupt);
 
+   ciclo_cpu();
+   
    close(socket_kscheduler);
+   close(socket_interrupt);
    close(socket_kmemory);
    close(socket_memorystick);
    log_destroy(logger);
@@ -137,19 +458,18 @@ int main(int argc, char* argv[]) {
 }
 
 
-void obtener_config() {
-   config = config_create("cpu.config");
+void obtener_config(char* path_config) {
+   config = config_create(path_config);
 
    ip_kscheduler = config_get_string_value(config, "IP_KSCHEDULER");
    puerto_kscheduler = config_get_string_value(config, "PUERTO_KSCHEDULER");
+   puerto_kinterrupt = config_get_string_value(config, "PUERTO_KINTERRUPT");
 
    ip_kmemory = config_get_string_value(config, "IP_KMEMORY");
    puerto_kmemory = config_get_string_value(config, "PUERTO_KMEMORY");
 
    ip_memorystick = config_get_string_value(config, "IP_MEMORYSTICK");
    puerto_memorystick = config_get_string_value(config, "PUERTO_MEMORYSTICK");
-
-   cpu_id = config_get_int_value(config, "CPU_ID");
 
    log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
 }

@@ -27,8 +27,8 @@ typedef enum {
 typedef enum {
     MENSAJE,
     PAQUETE,
-    INICIAR_PROCESO, // Para pedirle a memoria que inicialice estructuras
-    CORRUPCION_MEMORIA, // Para recibir el aviso de BSOD
+    INICIAR_PROCESO, 
+    CORRUPCION_MEMORIA, 
     PEDIR_INSTRUCCIONES,
     CONSULTAR_ESPACIO_LIBRE,
     LEER_MEMORIA,
@@ -39,8 +39,12 @@ typedef enum {
     SYSCALL,
     FIN_PROCESO,
     PEDIR_CONTEXTO,
-    GUARDAR_CONTEXTO
+    GUARDAR_CONTEXTO,
+
+    EXIT,
+    READY
 } op_code;
+
 
 typedef struct {
     int size;
