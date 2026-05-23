@@ -49,7 +49,18 @@ bool proceso_sigue_en_ejecucion(int pid){
 
 //para io
 t_list* lista_modulos_io;       // lista de t_io_modulo*
-pthread_mutex_t mutex_lista_io; 
+pthread_mutex_t mutex_lista_io;
+
+// para mutex
+// los nombres vienen del config (clave RECURSOS); se crean al arrancar, no dinámicamente
+char** nombres_mutexes;
+t_list* lista_mutexes;
+pthread_mutex_t mutex_lista_mutexes;
+
+// lista de todos los PCBs del sistema
+// la necesitamos para encontrar el PCB a partir del PID cuando llega un MUTEX_LOCK
+t_list* lista_todos_pcb;
+pthread_mutex_t mutex_lista_todos_pcb;
 /*
 void obtener_config(){
     config = config_create("src/scheduler.config");
@@ -77,6 +88,8 @@ void obtener_config(char* config_path){
     log_level = log_level_from_string(config_get_string_value(config,"LOG_LEVEL"));
     ip_kernel_memory = config_get_string_value(config,"IP_KERNEL_MEMORY");
     puerto_kernel_memory = config_get_string_value(config,"PUERTO_KERNEL_MEMORY");
+    // nombres de los mutex declarados en el sistema (ej: RECURSOS=[MUTEX1,MUTEX2])
+    nombres_mutexes = config_get_array_value(config, "RECURSOS");
 }
 
 void bsod() {
@@ -210,6 +223,11 @@ void crear_proceso_inicial(char* path) {
 
     log_info(logger, "## (%d) Se crea el proceso - Estado: NEW", pcb_inicial->pid);
 
+    // guardamos el PCB en la lista global para poder encontrarlo por PID después
+    pthread_mutex_lock(&mutex_lista_todos_pcb);
+    list_add(lista_todos_pcb, pcb_inicial);
+    pthread_mutex_unlock(&mutex_lista_todos_pcb);
+
     pthread_mutex_lock(&mutex_new);
     queue_push(cola_new, pcb_inicial);
     pthread_mutex_unlock(&mutex_new);
@@ -305,6 +323,64 @@ void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
     }
 }
 
+// hilo que queda leyendo mensajes de una CPU conectada
+// cuando llega MUTEX_LOCK o MUTEX_UNLOCK los maneja directamente
+// TODO (Flor/Romi): agregar acá los casos de INTERRUPCION, FIN_PROCESO, etc.
+void* hilo_atender_cpu(void* arg) {
+    int socket_cpu = *(int*)arg;
+    free(arg);
+    int cod_op;
+    while ((cod_op = recibir_operacion(socket_cpu)) != -1) {
+        manejar_op_cpu(socket_cpu, cod_op);
+    }
+    log_warning(logger, "## CPU desconectada (socket %d)", socket_cpu);
+    return NULL;
+}
+
+// loop principal de conexiones del scheduler
+// reemplaza a aceptar_conexiones() de utils para poder llamar directamente
+// a registrar_modulo_io() y a las funciones de CPU sin necesitar callbacks
+void escuchar_conexiones() {
+    while (1) {
+        int socket_cliente = esperar_conexion(socket_servidor);
+
+        // el primer mensaje identifica qué tipo de módulo se conectó
+        int tipo;
+        recv(socket_cliente, &tipo, sizeof(int), 0);
+
+        int ok = 1;
+
+        if (tipo == IO) {
+            // el módulo IO manda su nombre (longitud + string)
+            int largo;
+            recv(socket_cliente, &largo, sizeof(int), 0);
+            char nombre[100];
+            recv(socket_cliente, nombre, largo, 0);
+            nombre[largo] = '\0';
+            send(socket_cliente, &ok, sizeof(int), 0);
+            // llamada directa, sin intermediarios
+            registrar_modulo_io(socket_cliente, nombre);
+        }
+        else if (tipo == CPU) {
+            // TODO (Flor/Romi): recibir id de CPU y completar el registro
+            int cpu_id;
+            recv(socket_cliente, &cpu_id, sizeof(int), 0);
+            send(socket_cliente, &ok, sizeof(int), 0);
+            log_info(logger, "## CPU %d conectada (socket %d)", cpu_id, socket_cliente);
+            // lanzamos un hilo que queda leyendo mensajes de esta CPU
+            int* socket_heap = malloc(sizeof(int));
+            *socket_heap = socket_cliente;
+            pthread_t hilo;
+            pthread_create(&hilo, NULL, hilo_atender_cpu, socket_heap);
+            pthread_detach(hilo);
+        }
+        else {
+            log_warning(logger, "## Conexion de tipo desconocido: %d", tipo);
+            close(socket_cliente);
+        }
+    }
+}
+
 int main(int argc, char* argv[]){
     if (argc < 3) {
         printf("ERROR: Faltan parametros.\n");
@@ -326,8 +402,26 @@ int main(int argc, char* argv[]){
 
     lista_modulos_io = list_create();
     pthread_mutex_init(&mutex_lista_io, NULL);
-    al_conectarse_nuevo_io = registrar_modulo_io;
-    
+
+    // inicializar lista de PCBs
+    lista_todos_pcb = list_create();
+    pthread_mutex_init(&mutex_lista_todos_pcb, NULL);
+
+    // crear los mutex del sistema a partir de los nombres del config
+    lista_mutexes = list_create();
+    pthread_mutex_init(&mutex_lista_mutexes, NULL);
+    for (int i = 0; nombres_mutexes != NULL && nombres_mutexes[i] != NULL; i++) {
+        t_mutex_simulado* m = malloc(sizeof(t_mutex_simulado));
+        strncpy(m->nombre, nombres_mutexes[i], sizeof(m->nombre) - 1);
+        m->nombre[sizeof(m->nombre) - 1] = '\0';
+        m->libre           = true;
+        m->pid_owner       = 0;
+        m->cola_bloqueados = queue_create();
+        pthread_mutex_init(&m->mutex_interno, NULL);
+        list_add(lista_mutexes, m);
+        log_info(logger, "## Mutex '%s' inicializado", m->nombre);
+    }
+
     cola_new = queue_create();
     cola_ready = queue_create();
     cpus_conectadas = list_create();
@@ -357,7 +451,7 @@ int main(int argc, char* argv[]){
 
     crear_proceso_inicial(path_proceso_inicial);
 
-    aceptar_conexiones(socket_servidor);
+    escuchar_conexiones();
 
     return 0;
 }
@@ -461,6 +555,145 @@ void registrar_modulo_io(int socket, char* nombre) {
     pthread_create(&hilo, NULL, hilo_escucha_io, mod);
     pthread_detach(hilo);
 }
+
+// ── Mutex ─────────────────────────────────────────────────────────────────────
+
+// busca un PCB en la lista global por su PID
+// lo necesitamos cuando la CPU manda MUTEX_LOCK: nos dice el PID, nosotros buscamos el PCB
+t_pcb* buscar_pcb_por_pid(uint32_t pid) {
+    pthread_mutex_lock(&mutex_lista_todos_pcb);
+    t_pcb* resultado = NULL;
+    for (int i = 0; i < list_size(lista_todos_pcb); i++) {
+        t_pcb* p = list_get(lista_todos_pcb, i);
+        if (p->pid == pid) { resultado = p; break; }
+    }
+    pthread_mutex_unlock(&mutex_lista_todos_pcb);
+    return resultado;
+}
+
+// busca un mutex por nombre en la lista (busqueda lineal, hay pocos mutex)
+t_mutex_simulado* buscar_mutex(const char* nombre) {
+    pthread_mutex_lock(&mutex_lista_mutexes);
+    t_mutex_simulado* resultado = NULL;
+    for (int i = 0; i < list_size(lista_mutexes); i++) {
+        t_mutex_simulado* m = list_get(lista_mutexes, i);
+        if (strcmp(m->nombre, nombre) == 0) { resultado = m; break; }
+    }
+    pthread_mutex_unlock(&mutex_lista_mutexes);
+    return resultado;
+}
+
+// un proceso quiere tomar el mutex
+// si está libre: lo toma y sigue en EXEC → le respondemos OK a la CPU
+// si está ocupado: pasa a BLOCK y se encola en la cola del mutex
+void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
+    t_mutex_simulado* m = buscar_mutex(nombre_mutex);
+    if (m == NULL) {
+        log_error(logger, "## (%d) MUTEX_LOCK: mutex '%s' no existe en config", pid, nombre_mutex);
+        int err = -1;
+        send(socket_cpu, &err, sizeof(int), 0);
+        return;
+    }
+
+    pthread_mutex_lock(&m->mutex_interno);
+
+    if (m->libre) {
+        // mutex libre: el proceso lo toma y sigue ejecutando
+        m->libre     = false;
+        m->pid_owner = pid;
+        pthread_mutex_unlock(&m->mutex_interno);
+        log_info(logger, "## (%d) MUTEX_LOCK '%s': libre, proceso sigue en EXEC", pid, nombre_mutex);
+        int ok = 1;
+        send(socket_cpu, &ok, sizeof(int), 0);
+    } else {
+        // mutex ocupado: el proceso pasa a BLOCK y espera en la cola del mutex
+        t_pcb* pcb = buscar_pcb_por_pid(pid);
+        if (pcb == NULL) {
+            log_error(logger, "## MUTEX_LOCK: no encontre el PCB del PID %d", pid);
+            pthread_mutex_unlock(&m->mutex_interno);
+            int err = -1;
+            send(socket_cpu, &err, sizeof(int), 0);
+            return;
+        }
+        pcb->estado = BLOCK;
+        queue_push(m->cola_bloqueados, pcb);
+        pthread_mutex_unlock(&m->mutex_interno);
+        log_info(logger, "## (%d) MUTEX_LOCK '%s': ocupado por (%d), proceso pasa a BLOCK",
+                 pid, nombre_mutex, m->pid_owner);
+        int bloqueado = 0;
+        send(socket_cpu, &bloqueado, sizeof(int), 0);
+        // nota: la CPU que ejecutaba este proceso queda libre
+        // eso lo maneja Flor/Romi cuando implementen liberar_cpu_del_pcb
+    }
+}
+
+// un proceso libera el mutex que tenía
+// si hay procesos esperando: el primero de la cola toma el mutex y pasa a READY
+// si no hay nadie esperando: el mutex queda libre
+void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
+    t_mutex_simulado* m = buscar_mutex(nombre_mutex);
+    if (m == NULL) {
+        log_error(logger, "## (%d) MUTEX_UNLOCK: mutex '%s' no existe en config", pid, nombre_mutex);
+        int err = -1;
+        send(socket_cpu, &err, sizeof(int), 0);
+        return;
+    }
+
+    pthread_mutex_lock(&m->mutex_interno);
+
+    if (m->pid_owner != pid) {
+        // no debería pasar, pero lo manejamos igual
+        log_warning(logger, "## (%d) MUTEX_UNLOCK '%s': este proceso no lo tiene tomado (owner=%d)",
+                    pid, nombre_mutex, m->pid_owner);
+        pthread_mutex_unlock(&m->mutex_interno);
+        int ok = 1;
+        send(socket_cpu, &ok, sizeof(int), 0);
+        return;
+    }
+
+    if (!queue_is_empty(m->cola_bloqueados)) {
+        // hay alguien esperando: le damos el mutex directamente y lo mandamos a READY
+        t_pcb* siguiente = queue_pop(m->cola_bloqueados);
+        m->pid_owner = siguiente->pid;
+        // m->libre sigue en false: el mutex pasa directo al siguiente sin quedar libre
+        pthread_mutex_unlock(&m->mutex_interno);
+
+        siguiente->estado = READY;
+        pthread_mutex_lock(&mutex_ready);
+        queue_push(cola_ready, siguiente);
+        pthread_mutex_unlock(&mutex_ready);
+        log_info(logger, "## (%d) MUTEX_UNLOCK '%s': (%d) pasa de BLOCK a READY y toma el mutex",
+                 pid, nombre_mutex, siguiente->pid);
+    } else {
+        // nadie esperando: el mutex queda libre
+        m->libre     = true;
+        m->pid_owner = 0;
+        pthread_mutex_unlock(&m->mutex_interno);
+        log_info(logger, "## (%d) MUTEX_UNLOCK '%s': mutex queda libre", pid, nombre_mutex);
+    }
+
+    int ok = 1;
+    send(socket_cpu, &ok, sizeof(int), 0);
+}
+
+// recibe una operacion que mandó la CPU y la rutea al handler correcto
+void manejar_op_cpu(int socket, int op_code) {
+    if (op_code == MUTEX_LOCK || op_code == MUTEX_UNLOCK) {
+        // la CPU manda: PID (uint32_t) + nombre del mutex (string)
+        t_list* datos    = recibir_paquete(socket);
+        uint32_t pid     = *(uint32_t*) list_get(datos, 0);
+        char* nombre     = (char*)      list_get(datos, 1);
+
+        if (op_code == MUTEX_LOCK)
+            manejar_mutex_lock(socket, pid, nombre);
+        else
+            manejar_mutex_unlock(socket, pid, nombre);
+
+        list_destroy_and_destroy_elements(datos, free);
+    }
+}
+
+// ── IO ────────────────────────────────────────────────────────────────────────
 
 void bloqueado_por_irse_a_io(t_pcb* pcb, char* nombre_io, t_io_pedido* pedido) {
     pcb->estado = BLOCK;
