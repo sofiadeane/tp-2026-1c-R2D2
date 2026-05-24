@@ -32,6 +32,8 @@ sem_t sem_procesos_en_ready;
 
 char* algoritmo_planificacion; // "FIFO" o "RR"
 int rr_quantum;
+int grado_multiprogramacion;
+sem_t sem_grado_multiprogramacion;
 
 t_cpu* obtener_proxima_cpu_libre();
 
@@ -122,6 +124,7 @@ void* hilo_escucha_memoria(void* arg) {
 void* hilo_planificador_largo_plazo(void* arg) {
     while(1) {
         sem_wait(&sem_procesos_en_new);
+        sem_wait(&sem_grado_multiprogramacion);
 
         pthread_mutex_lock(&mutex_new);
         t_pcb* pcb = queue_pop(cola_new);
@@ -311,7 +314,9 @@ void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
             break;
 
         case FIN_PROCESO:
-            // Lógica para EXIT 
+            log_info(logger, "## (%d) - Fin de proceso", pcb_actualizado->pid);
+            sem_post(&sem_grado_multiprogramacion);
+            free(pcb_actualizado);
             break;
             
         case SYSCALL:
@@ -459,7 +464,9 @@ int main(int argc, char* argv[]){
 
     algoritmo_planificacion = config_get_string_value(config, "PLANIFICATION_ALGORITHM");
     rr_quantum = config_get_int_value(config, "RR_QUANTUM");
+    grado_multiprogramacion = config_get_int_value(config, "GRADO_MULTIPROGRAMACION");
 
+    sem_init(&sem_grado_multiprogramacion, 0, grado_multiprogramacion);
     sem_init(&sem_procesos_en_ready, 0, 0);
     sem_init(&sem_cpus_libres, 0, 0);
     
