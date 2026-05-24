@@ -316,8 +316,6 @@ void aceptar_conexiones(int socket_servidor) {
             case CPU:
                 strcpy(nuevo_cliente->tipo, "CPU");
                 recv(socket_cliente, &nuevo_cliente->id, sizeof(int), 0);
-                int ok_cpu = 1;
-                send(socket_cliente, &ok_cpu, sizeof(int), 0);
                 t_cpu* nueva_cpu = malloc(sizeof(t_cpu));
 
                 nueva_cpu->id = nuevo_cliente->id;
@@ -382,11 +380,34 @@ void atender_cliente(int socket_cliente, char* tipo_cliente) {
             
             list_destroy_and_destroy_elements(paquete_inicio, free);
             break;
-            case PEDIR_INSTRUCCIONES:
-                log_info(logger, "Me pidieron instrucciones (%s). Devolviendo mock...", tipo_cliente);
-                enviar_mensaje("SET AX 1\nSUM AX AX\nEXIT", socket_cliente); 
+            case PEDIR_INSTRUCCIONES: {
+                t_list* paquete_inst = recibir_paquete(socket_cliente);
+                list_destroy_and_destroy_elements(paquete_inst, free);
+                log_info(logger, "Me pidieron instrucciones (%s). Devolviendo mock EXIT...", tipo_cliente);
+                op_code resp = PEDIR_INSTRUCCIONES;
+                send(socket_cliente, &resp, sizeof(op_code), 0);
+                char* mock_inst = "EXIT";
+                int mock_size = strlen(mock_inst) + 1;
+                send(socket_cliente, &mock_size, sizeof(int), 0);
+                send(socket_cliente, mock_inst, mock_size, 0);
                 break;
-
+            }
+            case PEDIR_CONTEXTO: {
+                t_list* paquete_ctx = recibir_paquete(socket_cliente);
+                list_destroy_and_destroy_elements(paquete_ctx, free);
+                t_registros_cpu ctx_mock = {0};
+                int ctx_size = sizeof(t_registros_cpu);
+                send(socket_cliente, &ctx_size, sizeof(int), 0);
+                send(socket_cliente, &ctx_mock, ctx_size, 0);
+                log_info(logger, "PEDIR_CONTEXTO: devolviendo contexto en cero (mock)");
+                break;
+            }
+            case GUARDAR_CONTEXTO: {
+                t_list* paquete_gctx = recibir_paquete(socket_cliente);
+                list_destroy_and_destroy_elements(paquete_gctx, free);
+                log_info(logger, "GUARDAR_CONTEXTO: recibido y descartado (mock)");
+                break;
+            }
             case CONSULTAR_ESPACIO_LIBRE:
                 log_info(logger, "Me consultaron espacio libre. Devolviendo 4096...");
                 int espacio_mock = 4096;

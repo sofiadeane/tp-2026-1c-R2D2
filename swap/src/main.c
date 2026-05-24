@@ -39,7 +39,14 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    return 0;
+    int cod_op;
+    while ((cod_op = recibir_operacion(socket_kmem)) != -1) {
+        log_warning(logger, "Operacion recibida: %d (no implementada)", cod_op);
+    }
+
+    log_error(logger, "Conexion con kernel memory perdida");
+    close(socket_kmem);
+    return EXIT_FAILURE;
 }
 
 

@@ -68,6 +68,10 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
+    int largo_nombre = strlen(tipo_io) + 1;
+    send(socket_ksch, &largo_nombre, sizeof(int), 0);
+    send(socket_ksch, tipo_io, largo_nombre, 0);
+
     int confirmacion = 0;
     if (recv(socket_ksch, &confirmacion, sizeof(int), 0) > 0 && confirmacion == 1) {
         log_info(logger, "Handshake exitoso con kernel scheduler");

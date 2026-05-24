@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <stdint.h>
 #include <sys/socket.h>
 #include <commons/log.h>
 #include <netdb.h>
@@ -64,6 +65,20 @@ typedef struct {
     t_estado estado;
     t_buffer* buffer;
 } t_paquete;
+
+typedef struct {
+    uint32_t pc;
+    uint32_t eax;
+    uint32_t ebx;
+    uint32_t ecx;
+    uint32_t edx;
+    uint32_t si;
+    uint32_t di;
+    uint8_t ax;
+    uint8_t bx;
+    uint8_t cx;
+    uint8_t dx;
+} t_registros_cpu;
 
 typedef struct {
     int id;

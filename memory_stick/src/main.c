@@ -47,6 +47,9 @@ int main(void){
 		return EXIT_FAILURE;
 	}
 
+	cpus_conectadas = list_create();
+	sem_init(&sem_cpus_libres, 0, 0);
+
 	log_info(logger, "Servidor escuchando en puerto %s", puerto_escucha);
 	aceptar_conexiones(socket_servidor);
 

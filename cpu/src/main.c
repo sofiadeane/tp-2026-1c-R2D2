@@ -161,29 +161,31 @@ void ciclo_cpu(void) {
             agregar_a_paquete(p, partes[1], len);
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
-            seguir_ejecutando = false;
+            // crear mutex no bloquea al proceso, sigue ejecutando
 
         } else if (strcmp(partes[0], "MUTEX_LOCK") == 0) {
             int len = strlen(partes[1]) + 1;
             t_paquete* p = crear_paquete();
-            p->codigo_operacion = SYSCALL;
+            p->codigo_operacion = MUTEX_LOCK;
             agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, "MUTEX_LOCK", strlen("MUTEX_LOCK") + 1);
             agregar_a_paquete(p, partes[1], len);
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
-            seguir_ejecutando = false;
+            int respuesta_lock = 0;
+            recv(socket_kscheduler, &respuesta_lock, sizeof(int), 0);
+            if (respuesta_lock != 1) seguir_ejecutando = false; // bloqueado
 
         } else if (strcmp(partes[0], "MUTEX_UNLOCK") == 0) {
             int len = strlen(partes[1]) + 1;
             t_paquete* p = crear_paquete();
-            p->codigo_operacion = SYSCALL;
+            p->codigo_operacion = MUTEX_UNLOCK;
             agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, "MUTEX_UNLOCK", strlen("MUTEX_UNLOCK") + 1);
             agregar_a_paquete(p, partes[1], len);
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
-            seguir_ejecutando = false;
+            int respuesta_unlock = 0;
+            recv(socket_kscheduler, &respuesta_unlock, sizeof(int), 0);
+            // unlock no bloquea al proceso, sigue ejecutando
 
         } else if (strcmp(partes[0], "MEM_ALLOC") == 0) {
             int id_seg = atoi(partes[1]);
@@ -413,6 +415,7 @@ int main(int argc, char* argv[]) {
    if (socket_memorystick == -1) {
        log_error(logger, "No se pudo conectar al memory stick");
        close(socket_kscheduler);
+       close(socket_interrupt);
        close(socket_kmemory);
        return EXIT_FAILURE;
    }
@@ -422,6 +425,7 @@ int main(int argc, char* argv[]) {
    if (send(socket_memorystick, &mi_credencial, sizeof(int), 0) == -1) {
        log_error(logger, "Error al enviar identificacion al memory stick");
        close(socket_kscheduler);
+       close(socket_interrupt);
        close(socket_kmemory);
        close(socket_memorystick);
        return EXIT_FAILURE;
@@ -429,6 +433,7 @@ int main(int argc, char* argv[]) {
    if (send(socket_memorystick, &cpu_id, sizeof(int), 0) == -1) {
        log_error(logger, "Error al enviar cpu_id al memory stick");
        close(socket_kscheduler);
+       close(socket_interrupt);
        close(socket_kmemory);
        close(socket_memorystick);
        return EXIT_FAILURE;
@@ -439,6 +444,7 @@ int main(int argc, char* argv[]) {
    } else {
        log_error(logger, "Error en handshake con memory stick");
        close(socket_kscheduler);
+       close(socket_interrupt);
        close(socket_kmemory);
        close(socket_memorystick);
        return EXIT_FAILURE;

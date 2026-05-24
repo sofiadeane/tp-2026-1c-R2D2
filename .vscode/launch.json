@@ -1,0 +1,27 @@
+{
+    // Use IntelliSense to learn about possible attributes.
+    // Hover to view descriptions of existing attributes.
+    // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "CPU",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/cpu/bin/cpu",
+            "args": ["/home/utnso/tp-2026-1c-R2D2/cpu/cpu.config", "0"],
+            "stopAtEntry": false,
+            "cwd": "/home/utnso/tp-2026-1c-R2D2/cpu",
+            "environment": [],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "setupCommands": [
+                {
+                    "description": "Enable pretty-printing for gdb",
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                }
+            ]
+        }
+    ]
+}
