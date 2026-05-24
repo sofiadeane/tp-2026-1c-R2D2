@@ -224,7 +224,7 @@ void ciclo_cpu(void) {
 
         } else if (strcmp(partes[0], "EXIT") == 0) {
             t_paquete* p = crear_paquete();
-            p->codigo_operacion = EXIT;
+            p->codigo_operacion = EXIT; // cambiar acá
             agregar_a_paquete(p, &pid, sizeof(int));
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
@@ -247,7 +247,7 @@ void ciclo_cpu(void) {
         if (hay_interrupcion) {
             hay_interrupcion = 0;
             t_paquete* p = crear_paquete();
-            p->codigo_operacion = READY;
+            p->codigo_operacion = READY; // ACÁ TAMBIÉN
             agregar_a_paquete(p, &pid, sizeof(int));
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
@@ -299,9 +299,13 @@ char* fetch(int pid, uint32_t program_counter) {
 
 
 int main(int argc, char* argv[]) {
+   if (argc < 3) {
+       printf("Uso: %s <path_config> <cpu_id>\n", argv[0]);
+       return EXIT_FAILURE;
+   }
    saludar("cpu");
    obtener_config(argv[1]);
-   cpu_id = atoi(argv[2]); 
+   cpu_id = atoi(argv[2]);
 
    logger = log_create("cpu.log", "CPU", true, log_level);
 
@@ -460,6 +464,10 @@ int main(int argc, char* argv[]) {
 
 void obtener_config(char* path_config) {
    config = config_create(path_config);
+   if (config == NULL) {
+       printf("ERROR: No se pudo leer el archivo de configuracion en: %s\n", path_config);
+       exit(EXIT_FAILURE);
+   }
 
    ip_kscheduler = config_get_string_value(config, "IP_KSCHEDULER");
    puerto_kscheduler = config_get_string_value(config, "PUERTO_KSCHEDULER");

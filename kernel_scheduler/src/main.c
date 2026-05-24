@@ -261,16 +261,17 @@ void iniciar_hilo_quantum(t_pcb* pcb, t_cpu* cpu) {
     pthread_t thread_quantum;
     t_quantum_args* args = malloc(sizeof(t_quantum_args));
     args->pid = pcb->pid;
-    args->cpu_socket = cpu->socket;
+    args->cpu_socket = cpu->socket_interrupt;
     
     pthread_create(&thread_quantum, NULL, controlador_quantum, (void*)args);
     pthread_detach(thread_quantum);
 }
 
 
-void enviar_interrupcion(int socket_cpu) {
+void enviar_interrupcion(int socket_interrupt) {
+    if (socket_interrupt == -1) return;
     op_code codigo = INTERRUPCION;
-    send(socket_cpu, &codigo, sizeof(op_code), 0);
+    send(socket_interrupt, &codigo, sizeof(op_code), 0);
 }
 
 void desalojo_por_compactacion(t_pcb* pcb) {
@@ -366,13 +367,30 @@ void escuchar_conexiones() {
             int cpu_id;
             recv(socket_cliente, &cpu_id, sizeof(int), 0);
             send(socket_cliente, &ok, sizeof(int), 0);
-            log_info(logger, "## CPU %d conectada (socket %d)", cpu_id, socket_cliente);
-            // lanzamos un hilo que queda leyendo mensajes de esta CPU
-            int* socket_heap = malloc(sizeof(int));
-            *socket_heap = socket_cliente;
-            pthread_t hilo;
-            pthread_create(&hilo, NULL, hilo_atender_cpu, socket_heap);
-            pthread_detach(hilo);
+
+            // si la CPU ya está registrada, esta es la conexión del canal de interrupciones
+            pthread_mutex_lock(&mutex_cpus);
+            t_cpu* cpu_existente = NULL;
+            for (int i = 0; i < list_size(cpus_conectadas); i++) {
+                t_cpu* cpu = list_get(cpus_conectadas, i);
+                if (cpu->id == cpu_id) { cpu_existente = cpu; break; }
+            }
+
+            if (cpu_existente != NULL) {
+                cpu_existente->socket_interrupt = socket_cliente;
+                pthread_mutex_unlock(&mutex_cpus);
+                log_info(logger, "## CPU %d conectada al canal de interrupciones (socket %d)", cpu_id, socket_cliente);
+            } else {
+                pthread_mutex_unlock(&mutex_cpus);
+                registrar_cpu(socket_cliente, cpu_id);
+                log_info(logger, "## CPU %d conectada (socket %d)", cpu_id, socket_cliente);
+                // lanzamos un hilo que queda leyendo mensajes de esta CPU
+                int* socket_heap = malloc(sizeof(int));
+                *socket_heap = socket_cliente;
+                pthread_t hilo;
+                pthread_create(&hilo, NULL, hilo_atender_cpu, socket_heap);
+                pthread_detach(hilo);
+            }
         }
         else {
             log_warning(logger, "## Conexion de tipo desconocido: %d", tipo);

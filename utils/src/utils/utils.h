@@ -40,9 +40,8 @@ typedef enum {
     FIN_PROCESO,
     PEDIR_CONTEXTO,
     GUARDAR_CONTEXTO,
-
-    EXIT,
-    READY
+    MUTEX_LOCK,
+    MUTEX_UNLOCK
 } op_code;
 
 
@@ -51,14 +50,25 @@ typedef struct {
     void* stream;
 } t_buffer;
 
+typedef enum {
+    NEW,
+    READY,
+    EXEC,
+    BLOCK,
+    SUSP_READY,
+    SUSP_BLOCK,
+    EXIT
+} t_estado;
 typedef struct {
     op_code codigo_operacion;
+    t_estado estado;
     t_buffer* buffer;
 } t_paquete;
 
 typedef struct {
     int id;
     int socket;
+    int socket_interrupt;
     bool libre;
     int cpu_socket;
 } t_cpu;
@@ -66,6 +76,7 @@ typedef struct {
 
 int iniciar_servidor(char* puerto);
 int esperar_conexion(int socket_servidor);
+t_cpu* registrar_cpu(int socket, int cpu_id);
 int crear_conexion(char *ip, char* puerto);
 void liberar_conexion(int socket_cliente);
 //t_log* iniciar_logger(void);

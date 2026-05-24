@@ -316,10 +316,13 @@ void aceptar_conexiones(int socket_servidor) {
             case CPU:
                 strcpy(nuevo_cliente->tipo, "CPU");
                 recv(socket_cliente, &nuevo_cliente->id, sizeof(int), 0);
+                int ok_cpu = 1;
+                send(socket_cliente, &ok_cpu, sizeof(int), 0);
                 t_cpu* nueva_cpu = malloc(sizeof(t_cpu));
 
                 nueva_cpu->id = nuevo_cliente->id;
                 nueva_cpu->socket = socket_cliente;
+                nueva_cpu->socket_interrupt = -1;
                 nueva_cpu->libre = true;
 
                 pthread_mutex_lock(&mutex_cpus);
@@ -408,4 +411,20 @@ void atender_cliente(int socket_cliente, char* tipo_cliente) {
     }
     
     log_warning(logger, "El cliente %s se desconectó.", tipo_cliente);
+}
+
+t_cpu* registrar_cpu(int socket, int cpu_id) {
+    t_cpu* nueva_cpu = malloc(sizeof(t_cpu));
+    nueva_cpu->id = cpu_id;
+    nueva_cpu->socket = socket;
+    nueva_cpu->socket_interrupt = -1;
+    nueva_cpu->libre = true;
+
+    pthread_mutex_lock(&mutex_cpus);
+    list_add(cpus_conectadas, nueva_cpu);
+    pthread_mutex_unlock(&mutex_cpus);
+
+    sem_post(&sem_cpus_libres);
+
+    return nueva_cpu;
 }

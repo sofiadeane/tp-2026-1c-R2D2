@@ -5,15 +5,6 @@
 #include <utils/hello.h>
 #include <utils/utils.h>
 
-typedef enum {
-    NEW,
-    READY,
-    EXEC,
-    BLOCK,
-    SUSP_READY,
-    SUSP_BLOCK,
-    EXIT
-} t_estado;
 
 typedef struct {
     uint32_t pid;
