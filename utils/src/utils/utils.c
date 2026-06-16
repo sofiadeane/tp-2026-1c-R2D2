@@ -2,7 +2,6 @@
 #include "../utils/hello.h"
 
 t_list* cpus_conectadas = NULL;
-sem_t sem_cpus_libres;
 pthread_mutex_t mutex_cpus = PTHREAD_MUTEX_INITIALIZER;
 
 int crear_conexion(char *ip, char* puerto)
