@@ -6,142 +6,192 @@ t_config* config;
 t_log_level log_level;
 char* puerto_escucha;
 
-int main(void){
-	saludar("memory_stick");
+// Buffer de datos físicos del Memory Stick
+uint8_t* memoria;
+int tamanio_memoria;
+pthread_mutex_t mutex_memoria = PTHREAD_MUTEX_INITIALIZER;
 
-	obtener_config();
+// Socket hacia el Kernel Memory (para recibir operaciones de lectura/escritura)
+int socket_kernel_memory;
 
-	logger = iniciar_logger();
-	log_info(logger, "Logger Memory Sticks creado");
+int main(void) {
+    saludar("memory_stick");
 
-	/* ----------------------MEMORY STICK COMO CLIENTE DEL MEMORY KERNEL---------------------------*/
-	int conexion_memKernel;
-	char* ip_memKernel;
-	char* puerto_memKernel;
+    obtener_config();
 
-	int tipo = MEMSTICK;
-	int tamanio = config_get_int_value(config, "TAMANIO");
+    logger = iniciar_logger();
+    log_info(logger, "Logger Memory Sticks creado");
 
-	ip_memKernel = config_get_string_value(config, "IP_KMEM");
-	puerto_memKernel = config_get_string_value(config, "PUERTO_KMEM");
+    // Reservar el buffer de datos en RAM
+    tamanio_memoria = config_get_int_value(config, "TAMANIO");
+    memoria = malloc(tamanio_memoria);
+    memset(memoria, 0, tamanio_memoria);
 
-	conexion_memKernel = crear_conexion(ip_memKernel, puerto_memKernel);
-	if (conexion_memKernel == -1) {
-		log_error(logger, "No se pudo conectar al Kernel Memory en %s:%s", ip_memKernel, puerto_memKernel);
-		return EXIT_FAILURE;
-	}
+    /* -------- REGISTRO ANTE KERNEL MEMORY -------- */
+    char* ip_memKernel = config_get_string_value(config, "IP_KMEM");
+    char* puerto_memKernel = config_get_string_value(config, "PUERTO_KMEM");
 
-	send(conexion_memKernel, &tipo, sizeof(int), 0);
-	send(conexion_memKernel, &tamanio, sizeof(int), 0);
+    socket_kernel_memory = crear_conexion(ip_memKernel, puerto_memKernel);
+    if (socket_kernel_memory == -1) {
+        log_error(logger, "No se pudo conectar al Kernel Memory en %s:%s",
+                  ip_memKernel, puerto_memKernel);
+        return EXIT_FAILURE;
+    }
 
-	int ok;
-	recv(conexion_memKernel, &ok, sizeof(int), 0);
-	log_info(logger, "Identificacion ante Kernel Memory exitosa");
+    int tipo = MEMSTICK;
+    send(socket_kernel_memory, &tipo, sizeof(int), 0);
+    send(socket_kernel_memory, &tamanio_memoria, sizeof(int), 0);
 
-	/* ---------------------- MEMORY STICK COMO SERVIDOR DEL CPU ---------------------------*/
-	int socket_servidor;
+    int ok;
+    recv(socket_kernel_memory, &ok, sizeof(int), 0);
+    log_info(logger, "## Conectado a Kernel Memory");
 
-	socket_servidor = iniciar_servidor(puerto_escucha);
-	if (socket_servidor < 0) {
-		log_error(logger, "No se pudo iniciar el servidor en puerto %s", puerto_escucha);
-		return EXIT_FAILURE;
-	}
+    // Hilo separado para atender operaciones que KM nos envíe por esta conexión
+    pthread_t hilo_km;
+    pthread_create(&hilo_km, NULL, manejar_operaciones_km, NULL);
+    pthread_detach(hilo_km);
 
-	cpus_conectadas = list_create();
-	sem_init(&sem_cpus_libres, 0, 0);
+    /* -------- SERVIDOR PARA CPUs -------- */
+    int socket_servidor = iniciar_servidor(puerto_escucha);
+    if (socket_servidor < 0) {
+        log_error(logger, "No se pudo iniciar el servidor en puerto %s", puerto_escucha);
+        return EXIT_FAILURE;
+    }
 
-	log_info(logger, "Servidor escuchando en puerto %s", puerto_escucha);
-	aceptar_conexiones(socket_servidor);
+    cpus_conectadas = list_create();
+    sem_init(&sem_cpus_libres, 0, 0);
 
-	terminar_programa(socket_servidor, logger, config);
-	return EXIT_SUCCESS;
+    log_info(logger, "Servidor escuchando en puerto %s", puerto_escucha);
+    servidor_cpus(socket_servidor);
+
+    terminar_programa(socket_servidor, logger, config);
+    return EXIT_SUCCESS;
 }
 
 void obtener_config() {
-	config = config_create("memory_stick.config");
-	if (!config) {
-		printf("Error al cargar la configuracion\n");
-		exit(EXIT_FAILURE);
-	}
-	puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
-	log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
+    config = config_create("memory_stick.config");
+    if (!config) {
+        printf("Error al cargar la configuracion\n");
+        exit(EXIT_FAILURE);
+    }
+    puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
+    log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
 }
 
-t_log* iniciar_logger(void){
-	t_log* nuevo_logger = log_create("memory_stick.log", "MEM_STICKS", true, log_level);
-	if (nuevo_logger == NULL) {
-		printf("No se pudo crear el logger Memory Sticks\n");
-		exit(EXIT_FAILURE);
-	}
-	return nuevo_logger;
+t_log* iniciar_logger(void) {
+    t_log* nuevo_logger = log_create("memory_stick.log", "MEM_STICKS", true, log_level);
+    if (nuevo_logger == NULL) {
+        printf("No se pudo crear el logger Memory Sticks\n");
+        exit(EXIT_FAILURE);
+    }
+    return nuevo_logger;
 }
 
-void terminar_programa(int conexion, t_log* logger, t_config* config){
-	log_destroy(logger);
-	config_destroy(config);
-	liberar_conexion(conexion);
+void terminar_programa(int conexion, t_log* logger, t_config* config) {
+    log_destroy(logger);
+    config_destroy(config);
+    liberar_conexion(conexion);
 }
 
-/*
-void* manejar_cliente(void* args) {
-	t_cliente* cliente = (t_cliente*)args;
+// -------- Lógica de lectura/escritura --------
 
-	int ok = 1;
+// Bucle que atiende operaciones LEER_MEMORIA y ESCRIBIR_MEMORIA sobre `socket`.
+// Se usa tanto para el socket con KM como para los sockets con cada CPU.
+static void atender_operaciones_memoria(int socket) {
+    int cod_op;
 
-	if (strcmp(cliente->tipo, "CPU") == 0) {
-		send(cliente->socket, &ok, sizeof(int), 0);
-		log_info(logger, "## CPU %d conectada y lista", cliente->id);
-	} else {
-		log_info(logger, "Se trato de conectar alguien q na q ver");
-		free(cliente->tipo);
-		free(cliente);
-		return (void*)1;
-	}
+    while ((cod_op = recibir_operacion(socket)) != -1) {
+        uint32_t dir, tam;
 
-	free(cliente->tipo);
-	free(cliente);
-	return NULL;
+        if (cod_op == LEER_MEMORIA) {
+            // Recibir dirección física y cantidad de bytes a leer
+            recv(socket, &dir, sizeof(uint32_t), MSG_WAITALL);
+            recv(socket, &tam, sizeof(uint32_t), MSG_WAITALL);
+
+            // Enviar los bytes pedidos directamente desde el buffer
+            pthread_mutex_lock(&mutex_memoria);
+            send(socket, &memoria[dir], tam, 0);
+            pthread_mutex_unlock(&mutex_memoria);
+
+            log_info(logger, "## Lectura de %d bytes (dir. %d)", tam, dir);
+
+        } else if (cod_op == ESCRIBIR_MEMORIA) {
+            // Recibir dirección física y cantidad de bytes a escribir
+            recv(socket, &dir, sizeof(uint32_t), MSG_WAITALL);
+            recv(socket, &tam, sizeof(uint32_t), MSG_WAITALL);
+
+            // Escribir los bytes recibidos en el buffer
+            pthread_mutex_lock(&mutex_memoria);
+            recv(socket, &memoria[dir], tam, MSG_WAITALL);
+            pthread_mutex_unlock(&mutex_memoria);
+
+            int ok = 1;
+            send(socket, &ok, sizeof(int), 0);
+
+            log_info(logger, "## Escritura de %d bytes (dir. %d)", tam, dir);
+
+        } else {
+            log_warning(logger, "Operacion desconocida recibida: %d", cod_op);
+        }
+    }
 }
 
-void aceptar_conexiones(int socket_servidor) {
-	struct sockaddr_in dir_cliente;
-	socklen_t tam_direccion = sizeof(struct sockaddr_in);
+// -------- Handler del lado KM --------
 
-	while (1) {
-		int socket_cliente = accept(socket_servidor, (struct sockaddr*)&dir_cliente, &tam_direccion);
-
-		if (socket_cliente < 0) {
-			log_error(logger, "Error al aceptar conexion");
-			continue;
-		}
-
-		log_info(logger, "## Nueva conexion entrante (socket %d)", socket_cliente);
-
-		int tipo;
-		recv(socket_cliente, &tipo, sizeof(int), 0);
-
-		t_cliente* nuevo_cliente = malloc(sizeof(t_cliente));
-		nuevo_cliente->socket = socket_cliente;
-		nuevo_cliente->tipo = malloc(50);
-
-		switch(tipo) {
-			case CPU:
-				strcpy(nuevo_cliente->tipo, "CPU");
-				recv(socket_cliente, &nuevo_cliente->id, sizeof(int), 0);
-				break;
-			default:
-				log_error(logger, "## Identificacion fallida: tipo incorrecto (%d) en socket %d", tipo, socket_cliente);
-				free(nuevo_cliente->tipo);
-				free(nuevo_cliente);
-				close(socket_cliente);
-				continue;
-		}
-
-		log_info(logger, "## Identificacion correcta: modulo %s en socket %d", nuevo_cliente->tipo, socket_cliente);
-
-		pthread_t hilo;
-		pthread_create(&hilo, NULL, manejar_cliente, (void*)nuevo_cliente);
-		pthread_detach(hilo);
-	}
+// Hilo que atiende las operaciones que KM envía sobre la conexión de registro.
+void* manejar_operaciones_km(void* arg) {
+    (void)arg;
+    atender_operaciones_memoria(socket_kernel_memory);
+    log_warning(logger, "Kernel Memory se desconecto.");
+    return NULL;
 }
-*/
+
+// -------- Servidor de CPUs --------
+
+// Hilo lanzado por cada CPU que se conecta.
+// Envía confirmación y queda en bucle atendiendo lecturas/escrituras.
+static void* hilo_cpu(void* arg) {
+    t_cliente* cliente = (t_cliente*)arg;
+
+    int ok = 1;
+    send(cliente->socket, &ok, sizeof(int), 0);
+    log_info(logger, "## CPU %d conectada", cliente->id);
+
+    atender_operaciones_memoria(cliente->socket);
+
+    log_info(logger, "## CPU %d desconectada", cliente->id);
+    close(cliente->socket);
+    free(cliente->tipo);
+    free(cliente);
+    return NULL;
+}
+
+// Loop principal: acepta conexiones de CPUs y lanza un hilo por cada una.
+void servidor_cpus(int socket_servidor) {
+    while (1) {
+        int socket_cliente = accept(socket_servidor, NULL, NULL);
+        if (socket_cliente < 0) {
+            log_error(logger, "Error al aceptar conexion");
+            continue;
+        }
+
+        // Identificar el tipo de cliente (solo se esperan CPUs)
+        int tipo;
+        recv(socket_cliente, &tipo, sizeof(int), MSG_WAITALL);
+
+        if (tipo != CPU) {
+            log_warning(logger, "Conexion inesperada de tipo %d, ignorando", tipo);
+            close(socket_cliente);
+            continue;
+        }
+
+        t_cliente* cliente = malloc(sizeof(t_cliente));
+        cliente->socket = socket_cliente;
+        cliente->tipo = strdup("CPU");
+        recv(socket_cliente, &cliente->id, sizeof(int), MSG_WAITALL);
+
+        pthread_t hilo;
+        pthread_create(&hilo, NULL, hilo_cpu, cliente);
+        pthread_detach(hilo);
+    }
+}

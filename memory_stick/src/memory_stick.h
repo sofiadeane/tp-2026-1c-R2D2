@@ -3,16 +3,28 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <pthread.h>
 #include <commons/log.h>
-#include <commons/string.h>
 #include <commons/config.h>
 
 #include <utils/utils.h>
 
+// Buffer de datos físicos
+extern uint8_t* memoria;
+extern int tamanio_memoria;
+extern pthread_mutex_t mutex_memoria;
+extern int socket_kernel_memory;
+
 void obtener_config();
 t_log* iniciar_logger(void);
 void terminar_programa(int conexion, t_log* logger, t_config* config);
-void* manejar_cliente(void* args);
-void aceptar_conexiones(int socket_servidor);
+
+// Hilo que atiende las ops que llegan desde KM (LEER/ESCRIBIR)
+void* manejar_operaciones_km(void* arg);
+
+// Loop que acepta conexiones de CPUs
+void servidor_cpus(int socket_servidor);
 
 #endif

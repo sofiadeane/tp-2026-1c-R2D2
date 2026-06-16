@@ -414,7 +414,7 @@ void atender_cliente(int socket_cliente, char* tipo_cliente) {
                 send(socket_cliente, &espacio_mock, sizeof(int), 0);
                 break;
 
- // todavia no           case LEER_MEMORIA:
+            case LEER_MEMORIA:
             case ESCRIBIR_MEMORIA:
                 log_info(logger, "Petición de lectura/escritura recibida. Respondiendo OK...");
                 int ok = 1;
