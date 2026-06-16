@@ -53,6 +53,7 @@ typedef struct {
     uint32_t pid_owner;            // PID del proceso que lo tomo (0 si libre)
     t_queue* cola_bloqueados;      // procesos esperando este mutex, en orden de llegada
     pthread_mutex_t mutex_interno; // para que solo un hilo a la vez modifique este struct
+    int prioridad_original_owner;
 } t_mutex_simulado;
 
 // lista de todos los mutex del sistema (se carga desde config al arrancar)
@@ -79,6 +80,22 @@ void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex);
 void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex);
 void manejar_op_cpu(int socket, int op_code); // recibe la op de CPU y llama a lock o unlock
 void escuchar_conexiones();   // loop propio del scheduler, reemplaza aceptar_conexiones de utils
+
+extern t_queue** colas_ready;
+extern int num_colas;
+extern char** queues_algorithms;
+extern pthread_mutex_t* mutexes_ready;
+extern sem_t* sem_procesos_en_ready;
+extern sem_t sem_procesos_en_ready_global;
+
+void agregar_a_ready(t_pcb* pcb);
+t_pcb* seleccionar_proceso_cmn();
+void heredar_prioridad(t_mutex_simulado* mutex, uint32_t pid_bloqueado);
+void restaurar_prioridad(t_mutex_simulado* mutex);
+t_pcb* obtener_proceso_en_exec();
+void desalojar_por_prioridad(t_pcb* pcb_desalojado);
+void inicializar_colas_ready();
+void finalizar_proceso(t_pcb* pcb, char* motivo);
 
 
 #endif
