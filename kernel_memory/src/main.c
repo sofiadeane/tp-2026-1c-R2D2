@@ -11,7 +11,10 @@ t_config* config;
 t_log* logger;
 t_log_level log_level;
 char* puerto_escucha;
-
+extern char* scripts_basepath;
+extern int instruction_delay;
+extern t_list* procesos;
+extern pthread_mutex_t mutex_procesos;
 
 int main(int argc, char* argv[]) {
     saludar("kernel_memory");
@@ -22,7 +25,10 @@ int main(int argc, char* argv[]) {
         printf("Error al crear el logger\n");
         return 1;
     }
-    
+
+    if (procesos == NULL) procesos = list_create();
+    pthread_mutex_init(&mutex_procesos, NULL);
+
     int socket_servidor = iniciar_servidor(puerto_escucha);
     if (socket_servidor < 0) {
         log_error(logger, "No se pudo iniciar el servidor en puerto %s", puerto_escucha);
@@ -46,4 +52,6 @@ void obtener_config() {
     }
     puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
     log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
+    scripts_basepath = config_get_string_value(config, "SCRIPTS_BASEPATH");
+    instruction_delay = config_get_int_value(config, "INSTRUCTION_DELAY");
 }

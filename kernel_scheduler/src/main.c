@@ -61,6 +61,7 @@ void heredar_prioridad(t_mutex_simulado* mutex, uint32_t pid_bloqueado);
 void restaurar_prioridad(t_mutex_simulado* mutex);
 void finalizar_proceso(t_pcb* pcb, char* motivo);
 void inicializar_colas_ready();
+void crear_nuevo_proceso(char* path, int prioridad);
 
 //para io
 t_list* lista_modulos_io;       // lista de t_io_modulo*
@@ -360,6 +361,49 @@ void crear_proceso_inicial(char* path) {
 
     sem_post(&sem_procesos_en_new); 
 }
+
+void crear_nuevo_proceso(char* path, int prioridad) {
+    // Buscar el PID más alto actual
+    uint32_t nuevo_pid = 1;
+    pthread_mutex_lock(&mutex_lista_todos_pcb);
+    for (int i = 0; i < list_size(lista_todos_pcb); i++) {
+        t_pcb* p = list_get(lista_todos_pcb, i);
+        if (p->pid >= nuevo_pid) {
+            nuevo_pid = p->pid + 1;
+        }
+    }
+    pthread_mutex_unlock(&mutex_lista_todos_pcb);
+    
+    t_pcb* nuevo_pcb = malloc(sizeof(t_pcb));
+    nuevo_pcb->pid = nuevo_pid;
+    nuevo_pcb->prioridad = prioridad;
+    nuevo_pcb->estado = NEW;
+    nuevo_pcb->program_counter = 0;
+    nuevo_pcb->socket_cpu_asignada = -1;
+    nuevo_pcb->cpu_socket = -1;
+    nuevo_pcb->tiempo_inicio_exec = 0;
+    
+    log_info(logger, "## (%d) Se crea el proceso - Estado: NEW", nuevo_pid);
+    
+    pthread_mutex_lock(&mutex_lista_todos_pcb);
+    list_add(lista_todos_pcb, nuevo_pcb);
+    pthread_mutex_unlock(&mutex_lista_todos_pcb);
+    
+    pthread_mutex_lock(&mutex_new);
+    queue_push(cola_new, nuevo_pcb);
+    pthread_mutex_unlock(&mutex_new);
+    
+    // Notificar a Kernel Memory
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = INICIAR_PROCESO;
+    agregar_a_paquete(paquete, &(nuevo_pcb->pid), sizeof(uint32_t));
+    agregar_a_paquete(paquete, path, strlen(path) + 1);
+    enviar_paquete(paquete, socket_kernel_memory);
+    eliminar_paquete(paquete);
+    
+    sem_post(&sem_procesos_en_new);
+}
+
 void* controlador_quantum(void* arg) {
     t_quantum_args* args = (t_quantum_args*)arg;
     
@@ -831,6 +875,51 @@ void manejar_op_cpu(int socket, int op_code) {
             manejar_mutex_unlock(socket, pid, nombre);
 
         list_destroy_and_destroy_elements(datos, free);
+    }
+      else if (op_code == SYSCALL) {
+        t_list* datos = recibir_paquete(socket);
+        uint32_t pid = *(uint32_t*) list_get(datos, 0);
+        char* syscall = (char*) list_get(datos, 1);
+        
+        log_info(logger, "## (%d) - Solicito syscall: %s", pid, syscall);
+        
+        if (strcmp(syscall, "INIT_PROC") == 0) {
+            char* path = (char*) list_get(datos, 2);
+            int prioridad = *(int*) list_get(datos, 3);
+            log_info(logger, "## (%d) Creando nuevo proceso: %s con prioridad %d", pid, path, prioridad);
+            crear_nuevo_proceso(path, prioridad);
+        }
+        else if (strcmp(syscall, "EXIT") == 0) {
+            t_pcb* pcb = buscar_pcb_por_pid(pid);
+            if (pcb != NULL) {
+                finalizar_proceso(pcb, "EXIT");
+            }
+        }
+        else if (strcmp(syscall, "SLEEP") == 0) {
+            // TODO: Manejar SLEEP
+            log_info(logger, "## (%d) SLEEP no implementado aún", pid);
+        }
+        else if (strcmp(syscall, "STDOUT") == 0) {
+            // TODO: Manejar STDOUT
+            log_info(logger, "## (%d) STDOUT no implementado aún", pid);
+        }
+        else if (strcmp(syscall, "STDIN") == 0) {
+            // TODO: Manejar STDIN
+            log_info(logger, "## (%d) STDIN no implementado aún", pid);
+        }
+        else {
+            log_warning(logger, "## (%d) Syscall desconocida: %s", pid, syscall);
+        }
+        
+        list_destroy_and_destroy_elements(datos, free);
+        t_paquete* respuesta = crear_paquete();
+        respuesta->codigo_operacion = SYSCALL_OK;
+        int ok = 1;
+        agregar_a_paquete(respuesta, &ok, sizeof(int));
+        enviar_paquete(respuesta, socket);
+        eliminar_paquete(respuesta);
+        
+        log_info(logger, "## (%d) - Syscall %s confirmada", pid, syscall);
     }
 }
 

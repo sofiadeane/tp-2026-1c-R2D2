@@ -5,12 +5,6 @@
 #include <utils/utils.h>
 #include <pthread.h>
 
-typedef struct {
-    int pid;
-    char* path;
-    t_registros_cpu contexto;
-} t_proceso_km;
-
 extern t_config* config;
 extern t_log* logger;
 extern t_log_level log_level;

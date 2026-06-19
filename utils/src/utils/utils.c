@@ -5,6 +5,11 @@ t_list* cpus_conectadas = NULL;
 sem_t sem_cpus_libres;
 pthread_mutex_t mutex_cpus = PTHREAD_MUTEX_INITIALIZER;
 
+t_list* procesos = NULL;
+pthread_mutex_t mutex_procesos = PTHREAD_MUTEX_INITIALIZER;
+char* scripts_basepath = NULL;
+int instruction_delay = 0;
+
 int crear_conexion(char *ip, char* puerto)
 {
 	struct addrinfo hints;
@@ -374,22 +379,106 @@ void atender_cliente(int socket_cliente, char* tipo_cliente) {
             log_info(logger, "Peticion de INICIAR_PROCESO recibida.");
             t_list* paquete_inicio = recibir_paquete(socket_cliente);
             
-            uint32_t* pid = list_get(paquete_inicio, 0);
-            char* path = list_get(paquete_inicio, 1);
-            log_info(logger, "Me pidieron crear estructuras para el PID %d con path %s", *pid, path);
+            uint32_t* pid_ptr = list_get(paquete_inicio, 0);
+            uint32_t pid = *pid_ptr;
+            char* path_completo = list_get(paquete_inicio, 1);
+            char* nombre_archivo = strrchr(path_completo, '/');
+            if (nombre_archivo != NULL) {
+                nombre_archivo++;
+            } else {
+                nombre_archivo = path_completo;
+            }
+
+            log_info(logger, "Me pidieron crear estructuras para el PID %d con path %s", pid, path_completo);
             
+            t_proceso_km* nuevo_proceso = malloc(sizeof(t_proceso_km));
+            nuevo_proceso->pid = pid;
+            nuevo_proceso->path = strdup(nombre_archivo);
+            nuevo_proceso->contexto = (t_registros_cpu){0}; // Inicializar contexto en 0
+    
+            pthread_mutex_lock(&mutex_procesos);
+            list_add(procesos, nuevo_proceso);
+            pthread_mutex_unlock(&mutex_procesos);
+    
+            log_info(logger, "## PID: %d - Proceso Creado", pid);
+
             list_destroy_and_destroy_elements(paquete_inicio, free);
             break;
             case PEDIR_INSTRUCCIONES: {
                 t_list* paquete_inst = recibir_paquete(socket_cliente);
+                uint32_t pid = *(uint32_t*) list_get(paquete_inst, 0);
+                uint32_t program_counter = *(uint32_t*) list_get(paquete_inst, 1);
                 list_destroy_and_destroy_elements(paquete_inst, free);
-                log_info(logger, "Me pidieron instrucciones (%s). Devolviendo mock EXIT...", tipo_cliente);
+                
+                // Buscar el proceso en la lista
+                pthread_mutex_lock(&mutex_procesos);
+                t_proceso_km* proceso = NULL;
+                for (int i = 0; i < list_size(procesos); i++) {
+                    t_proceso_km* p = list_get(procesos, i);
+                    if (p->pid == pid) {
+                        proceso = p;
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&mutex_procesos);
+                
+                char* instruccion = NULL;
+                
+                if (proceso == NULL) {
+                    log_error(logger, "PID %d no encontrado para obtener instrucción", pid);
+                    instruccion = strdup("EXIT");
+                } else {
+                    // Construir la ruta completa
+                    char path_completo[512];
+                    snprintf(path_completo, sizeof(path_completo), "%s/%s", scripts_basepath, proceso->path);
+                    
+                    // Leer el archivo
+                    FILE* archivo = fopen(path_completo, "r");
+                    if (archivo == NULL) {
+                        log_error(logger, "No se pudo abrir el archivo: %s", path_completo);
+                        instruccion = strdup("EXIT");
+                    } else {
+                        // Saltar líneas hasta llegar al program_counter
+                        char* linea = NULL;
+                        size_t len = 0;
+                        ssize_t read;
+                        int linea_actual = 0;
+                        instruccion = NULL;
+                        
+                        while ((read = getline(&linea, &len, archivo)) != -1) {
+                            if (linea_actual == program_counter) {
+                                // Eliminar salto de línea
+                                if (linea[read - 1] == '\n') {
+                                    linea[read - 1] = '\0';
+                                }
+                                instruccion = strdup(linea);
+                                break;
+                            }
+                            linea_actual++;
+                        }
+                        free(linea);
+                        fclose(archivo);
+                        
+                        if (instruccion == NULL) {
+                            log_error(logger, "No se encontró instrucción en línea %d para PID %d", program_counter, pid);
+                            instruccion = strdup("EXIT");
+                        }
+                    }
+                }
+                
+                // Simular delay
+                usleep(instruction_delay * 1000);
+                
+                // Enviar la instrucción
+                log_info(logger, "## PID: %d - Obtener instrucción: %d - Instrucción: %s", pid, program_counter, instruccion);
+                
                 op_code resp = PEDIR_INSTRUCCIONES;
                 send(socket_cliente, &resp, sizeof(op_code), 0);
-                char* mock_inst = "EXIT";
-                int mock_size = strlen(mock_inst) + 1;
-                send(socket_cliente, &mock_size, sizeof(int), 0);
-                send(socket_cliente, mock_inst, mock_size, 0);
+                int inst_size = strlen(instruccion) + 1;
+                send(socket_cliente, &inst_size, sizeof(int), 0);
+                send(socket_cliente, instruccion, inst_size, 0);
+                
+                free(instruccion);
                 break;
             }
             case PEDIR_CONTEXTO: {

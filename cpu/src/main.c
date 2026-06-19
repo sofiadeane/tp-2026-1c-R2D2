@@ -222,7 +222,7 @@ void ciclo_cpu(void) {
             agregar_a_paquete(p, &prioridad, sizeof(int));
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
-            seguir_ejecutando = false;
+            seguir_ejecutando = true;
 
         } else if (strcmp(partes[0], "EXIT") == 0) {
             t_paquete* p = crear_paquete();

@@ -39,6 +39,7 @@ typedef enum {
     EJECUTAR_PROCESO,
     INTERRUPCION,
     SYSCALL,
+    SYSCALL_OK,
     FIN_PROCESO,
     PEDIR_CONTEXTO,
     GUARDAR_CONTEXTO,
@@ -89,6 +90,16 @@ typedef struct {
     int cpu_socket;
 } t_cpu;
 
+typedef struct {
+    int pid;
+    char* path;
+    t_registros_cpu contexto;
+} t_proceso_km;
+
+extern t_list* procesos;
+extern pthread_mutex_t mutex_procesos;
+extern char* scripts_basepath;
+extern int instruction_delay;
 
 int iniciar_servidor(char* puerto);
 int esperar_conexion(int socket_servidor);
