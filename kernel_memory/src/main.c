@@ -8,11 +8,9 @@ char* puerto_escucha;
 sem_t sem_cpus_libres;
 t_list* lista_procesos;
 t_list* lista_huecos;
-char* allocation_strategy;char* ruta_scripts;   // directorio donde viven los archivos de pseudocódigo (.txt)
+char* allocation_strategy;
+char* ruta_scripts;
 int instruction_delay;
-
-t_list* procesos;
-pthread_mutex_t mutex_procesos = PTHREAD_MUTEX_INITIALIZER;
 
 // Lista de Memory Sticks conectados (cada uno representa una franja del espacio físico)
 t_list* memory_sticks;
@@ -32,28 +30,17 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    procesos      = list_create();
-    memory_sticks = list_create();
-
-    // cpus_conectadas es global de utils, la inicializamos para evitar punteros nulos
+    memory_sticks  = list_create();
+    lista_procesos = list_create();
+    lista_huecos   = list_create();
     cpus_conectadas = list_create();
     sem_init(&sem_cpus_libres, 0, 0);
-
-    
-    lista_procesos = list_create();
-    lista_huecos = list_create();
-    // TODO: Acá faltaría agregar el primer t_hueco gigante cuando integren Memory Stick
 
     int socket_servidor = iniciar_servidor(puerto_escucha);
     if (socket_servidor < 0) {
         log_error(logger, "No se pudo iniciar el servidor en puerto %s", puerto_escucha);
         return 1;
     }
-    
-
-
-    cpus_conectadas = list_create();
-    sem_init(&sem_cpus_libres, 0, 0);
 
     log_info(logger, "Servidor escuchando en puerto %s", puerto_escucha);
     aceptar_clientes_km(socket_servidor);
@@ -67,10 +54,11 @@ void obtener_config() {
         printf("Error al cargar la configuracion\n");
         exit(1);
     }
-    puerto_escucha    = config_get_string_value(config, "PUERTO_ESCUCHA");
-    log_level         = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
-    ruta_scripts      = config_get_string_value(config, "SCRIPTS_BASEPATH");
-    instruction_delay = config_get_int_value(config, "INSTRUCTION_DELAY");
+    puerto_escucha       = config_get_string_value(config, "PUERTO_ESCUCHA");
+    log_level            = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
+    ruta_scripts         = config_get_string_value(config, "SCRIPTS_BASEPATH");
+    instruction_delay    = config_get_int_value(config, "INSTRUCTION_DELAY");
+    allocation_strategy  = config_get_string_value(config, "ALLOCATION_STRATEGY");
 }
 
 
@@ -362,8 +350,6 @@ void aceptar_clientes_km(int socket_servidor) {
         pthread_create(&hilo, NULL, hilo_cliente, args);
         pthread_detach(hilo);
     }
-
-    allocation_strategy = config_get_string_value(config, "ALLOCATION_STRATEGY");
 }
 
 t_hueco* encontrar_hueco(uint32_t tamano) {

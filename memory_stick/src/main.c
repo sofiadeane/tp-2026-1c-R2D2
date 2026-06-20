@@ -6,6 +6,8 @@ t_config* config;
 t_log_level log_level;
 char* puerto_escucha;
 
+sem_t sem_cpus_libres;
+
 // Buffer de datos físicos del Memory Stick
 uint8_t* memoria;
 int tamanio_memoria;
