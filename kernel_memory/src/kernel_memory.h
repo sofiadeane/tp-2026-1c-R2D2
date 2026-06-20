@@ -7,11 +7,19 @@
 #include <commons/string.h>
 
 // Proceso gestionado por el Kernel Memory
+// Segmento suspendido en SWAP: no viaja a la CPU, es uso exclusivo de Kernel Memory.
+typedef struct {
+    int id_segmento;
+    uint32_t tamanio;
+    t_list* bloques_swap; // numeros de bloque, en orden
+} t_segmento_suspendido;
+
 typedef struct {
     int pid;
     char* path;
     t_registros_cpu contexto;
-    t_list* segmentos;
+    t_list* segmentos;             // segmentos activos en memoria principal (viajan a la CPU)
+    t_list* segmentos_suspendidos; // segmentos movidos a SWAP (t_segmento_suspendido*)
 } t_proceso_km;
 
 // Un Memory Stick conectado, representado como una franja del espacio de memoria global.
@@ -44,6 +52,11 @@ extern t_list* memory_sticks;        // lista de t_memory_stick_info* ordenada p
 extern uint32_t memoria_total;       // suma de los tamaños de todos los MS conectados
 extern pthread_mutex_t mutex_ms;     // protege memory_sticks y memoria_total
 extern int socket_scheduler;         // socket hacia el Kernel Scheduler (para notificaciones)
+extern int socket_swap;              // socket hacia el modulo SWAP
+extern int block_size_swap;          // tamano de cada bloque de SWAP
+extern int swap_total_size;          // tamano total del archivo de SWAP
+extern t_list* lista_bloques_swap_libres;
+extern bool bloques_swap_inicializados;
 
 // Configuración
 void obtener_config();
@@ -58,6 +71,13 @@ int crear_proceso(int pid, char* path);
 int crear_segmento(int pid, int id_seg, uint32_t tamano);
 void eliminar_segmento(int pid, int id_seg);
 void finalizar_proceso(int pid);
+
+// Gestión de bloques de SWAP
+void inicializar_bloques_swap();
+int obtener_bloque_libre();
+void liberar_bloque_swap(int numero_bloque);
+void suspender_proceso(int pid);
+void desuspender_proceso(int pid);
 
 // Gestión de Memory Sticks
 t_memory_stick_info* encontrar_memory_stick(uint32_t dir_fisica, uint32_t* dir_local);

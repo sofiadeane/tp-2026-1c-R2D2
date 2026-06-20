@@ -20,6 +20,13 @@ pthread_mutex_t mutex_ms = PTHREAD_MUTEX_INITIALIZER;
 // Socket del Kernel Scheduler (para enviarle notificaciones sobre la memoria)
 int socket_scheduler = -1;
 
+// Socket del modulo SWAP y sus parametros (informados al conectarse)
+int socket_swap = -1;
+int block_size_swap = 0;
+int swap_total_size = 0;
+t_list* lista_bloques_swap_libres;
+bool bloques_swap_inicializados = false;
+
 int main(int argc, char* argv[]) {
     saludar("kernel_memory");
     obtener_config();
@@ -78,6 +85,28 @@ static void manejar_kernel_scheduler(int socket) {
                 char*    path = list_get(datos, 1);
                 log_info(logger, "INICIAR_PROCESO PID %d path '%s' (TODO Issue 3)", *pid, path);
                 list_destroy_and_destroy_elements(datos, free);
+                break;
+            }
+            case SUSPENDER_PROCESO: {
+                int pid;
+                recv(socket, &pid, sizeof(int), MSG_WAITALL);
+
+                suspender_proceso(pid);
+
+                int cod_resp = PROCESO_SUSPENDIDO;
+                send(socket, &cod_resp, sizeof(int), 0);
+                send(socket, &pid, sizeof(int), 0);
+                break;
+            }
+            case DESSUSPENDER_PROCESO: {
+                int pid;
+                recv(socket, &pid, sizeof(int), MSG_WAITALL);
+
+                desuspender_proceso(pid);
+
+                int cod_resp = PROCESO_DESSUSPENDIDO;
+                send(socket, &cod_resp, sizeof(int), 0);
+                send(socket, &pid, sizeof(int), 0);
                 break;
             }
             default:
@@ -143,6 +172,14 @@ static void* hilo_cliente(void* arg) {
             send(args->socket, &ok, sizeof(int), 0);
             manejar_cpu_km(args->socket, args->id);
             break;
+        }
+        case SWAP: {
+            int ok = 1;
+            send(args->socket, &ok, sizeof(int), 0);
+            socket_swap = args->socket;
+            log_info(logger, "## SWAP conectado");
+            free(args); // no cerramos el socket: queda guardado en socket_swap para usarlo despues
+            return NULL;
         }
         default:
             log_warning(logger, "Tipo de cliente desconocido: %d", args->tipo);
@@ -339,6 +376,12 @@ void aceptar_clientes_km(int socket_servidor) {
                 recv(socket_cliente, &args->tamanio, sizeof(int), MSG_WAITALL);
                 log_info(logger, "## Memory Stick de %d bytes identificado", args->tamanio);
                 break;
+            case SWAP:
+                recv(socket_cliente, &block_size_swap, sizeof(int), MSG_WAITALL);
+                recv(socket_cliente, &swap_total_size, sizeof(int), MSG_WAITALL);
+                log_info(logger, "## SWAP identificado (bloques de %d bytes, %d bytes totales)",
+                         block_size_swap, swap_total_size);
+                break;
             default:
                 log_warning(logger, "Tipo de conexion desconocido: %d, ignorando", tipo);
                 close(socket_cliente);
@@ -380,9 +423,10 @@ t_hueco* encontrar_hueco(uint32_t tamano) {
 int crear_proceso(int pid, char* path) { 
     t_proceso_km* nuevo_proceso = malloc(sizeof(t_proceso_km));
     nuevo_proceso->pid = pid;
-    nuevo_proceso->path = string_duplicate(path); 
+    nuevo_proceso->path = string_duplicate(path);
     nuevo_proceso->segmentos = list_create();
-    
+    nuevo_proceso->segmentos_suspendidos = list_create();
+
     list_add(lista_procesos, nuevo_proceso);
     
     log_info(logger, "## PID: %d - Proceso Creado", pid);
@@ -419,4 +463,172 @@ void eliminar_segmento(int pid, int id_seg) {
 
 void finalizar_proceso(int pid) {
     // Implementación futura
+}
+
+void inicializar_bloques_swap() {
+    lista_bloques_swap_libres = list_create();
+
+    int total_bloques = swap_total_size / block_size_swap;
+    for (int i = 0; i < total_bloques; i++) {
+        int* numero_bloque = malloc(sizeof(int));
+        *numero_bloque = i;
+        list_add(lista_bloques_swap_libres, numero_bloque);
+    }
+
+    bloques_swap_inicializados = true;
+    log_info(logger, "SWAP inicializado: %d bloques de %d bytes disponibles", total_bloques, block_size_swap);
+}
+
+int obtener_bloque_libre() {
+    if (!bloques_swap_inicializados) {
+        inicializar_bloques_swap();
+    }
+
+    if (list_is_empty(lista_bloques_swap_libres)) {
+        log_error(logger, "No hay bloques de SWAP libres");
+        return -1;
+    }
+
+    int* numero_bloque = list_remove(lista_bloques_swap_libres, 0);
+    int valor = *numero_bloque;
+    free(numero_bloque);
+    return valor;
+}
+
+void liberar_bloque_swap(int numero_bloque) {
+    int* nuevo = malloc(sizeof(int));
+    *nuevo = numero_bloque;
+    list_add(lista_bloques_swap_libres, nuevo);
+}
+
+void suspender_proceso(int pid) {
+    t_proceso_km* proceso = NULL;
+    for (int i = 0; i < list_size(lista_procesos); i++) {
+        t_proceso_km* p = list_get(lista_procesos, i);
+        if (p->pid == pid) {
+            proceso = p;
+            break;
+        }
+    }
+
+    if (proceso == NULL) {
+        log_error(logger, "No se encontro el proceso %d para suspender", pid);
+        return;
+    }
+
+    while (!list_is_empty(proceso->segmentos)) {
+        t_segmento* segmento = list_remove(proceso->segmentos, 0);
+
+        t_segmento_suspendido* suspendido = malloc(sizeof(t_segmento_suspendido));
+        suspendido->id_segmento = segmento->id_segmento;
+        suspendido->tamanio = segmento->limite;
+        suspendido->bloques_swap = list_create();
+
+        uint32_t movidos = 0;
+        while (movidos < segmento->limite) {
+            uint32_t a_mover = minimo_entre(segmento->limite - movidos, (uint32_t)block_size_swap);
+
+            void* datos = leer_de_memoria(segmento->base + movidos, a_mover);
+
+            void* bloque = malloc(block_size_swap);
+            memset(bloque, 0, block_size_swap);
+            memcpy(bloque, datos, a_mover);
+            free(datos);
+
+            int numero_bloque = obtener_bloque_libre();
+            uint32_t numero_bloque_u = (uint32_t)numero_bloque;
+
+            int cod_op = ESCRIBIR_BLOQUE_SWAP;
+            send(socket_swap, &cod_op, sizeof(int), 0);
+            send(socket_swap, &numero_bloque_u, sizeof(uint32_t), 0);
+            send(socket_swap, bloque, block_size_swap, 0);
+            free(bloque);
+
+            int ok;
+            recv(socket_swap, &ok, sizeof(int), MSG_WAITALL);
+
+            int* numero_guardado = malloc(sizeof(int));
+            *numero_guardado = numero_bloque;
+            list_add(suspendido->bloques_swap, numero_guardado);
+
+            movidos += a_mover;
+        }
+
+        list_add(proceso->segmentos_suspendidos, suspendido);
+
+        t_hueco* hueco = malloc(sizeof(t_hueco));
+        hueco->base = segmento->base;
+        hueco->limite = segmento->limite;
+        list_add(lista_huecos, hueco);
+
+        free(segmento);
+    }
+
+    log_info(logger, "## PID: %d - Proceso suspendido", pid);
+}
+
+void desuspender_proceso(int pid) {
+    t_proceso_km* proceso = NULL;
+    for (int i = 0; i < list_size(lista_procesos); i++) {
+        t_proceso_km* p = list_get(lista_procesos, i);
+        if (p->pid == pid) {
+            proceso = p;
+            break;
+        }
+    }
+
+    if (proceso == NULL) {
+        log_error(logger, "No se encontro el proceso %d para des-suspender", pid);
+        return;
+    }
+
+    while (!list_is_empty(proceso->segmentos_suspendidos)) {
+        t_segmento_suspendido* suspendido = list_get(proceso->segmentos_suspendidos, 0);
+
+        t_hueco* hueco = encontrar_hueco(suspendido->tamanio);
+        if (hueco == NULL) {
+            log_warning(logger, "No hay espacio para des-suspender el segmento %d del PID %d, se deja suspendido",
+                        suspendido->id_segmento, pid);
+            break;
+        }
+
+        list_remove(proceso->segmentos_suspendidos, 0);
+
+        t_segmento* segmento = malloc(sizeof(t_segmento));
+        segmento->id_segmento = suspendido->id_segmento;
+        segmento->base = hueco->base;
+        segmento->limite = suspendido->tamanio;
+
+        hueco->base += suspendido->tamanio;
+        hueco->limite -= suspendido->tamanio;
+
+        uint32_t restaurados = 0;
+        while (!list_is_empty(suspendido->bloques_swap)) {
+            int* numero_bloque = list_remove(suspendido->bloques_swap, 0);
+            uint32_t numero_bloque_u = (uint32_t)(*numero_bloque);
+
+            int cod_op = LEER_BLOQUE_SWAP;
+            send(socket_swap, &cod_op, sizeof(int), 0);
+            send(socket_swap, &numero_bloque_u, sizeof(uint32_t), 0);
+
+            void* bloque = malloc(block_size_swap);
+            recv(socket_swap, bloque, block_size_swap, MSG_WAITALL);
+
+            uint32_t a_escribir = minimo_entre(suspendido->tamanio - restaurados, (uint32_t)block_size_swap);
+            escribir_en_memoria(segmento->base + restaurados, bloque, a_escribir);
+            free(bloque);
+
+            liberar_bloque_swap(*numero_bloque);
+            free(numero_bloque);
+
+            restaurados += a_escribir;
+        }
+
+        list_add(proceso->segmentos, segmento);
+
+        list_destroy(suspendido->bloques_swap);
+        free(suspendido);
+    }
+
+    log_info(logger, "## PID: %d - Proceso des-suspendido", pid);
 }
