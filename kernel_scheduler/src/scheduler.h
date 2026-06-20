@@ -5,6 +5,8 @@
 #include <utils/hello.h>
 #include <utils/utils.h>
 
+#define DESALOJO_POR_PRIORIDAD 1
+#define DESALOJO_POR_QUANTUM   2
 
 typedef struct {
     uint32_t pid;
@@ -16,6 +18,9 @@ typedef struct {
     uint32_t tiempo_ejecucion;
     time_t tiempo_entrada_block;
     int cpu_socket;
+    int quantum_restante;
+    int cola_original;
+    int motivo_desalojo;
     // falta agregar cosas
 } t_pcb;
 
@@ -87,9 +92,12 @@ extern char** queues_algorithms;
 extern pthread_mutex_t* mutexes_ready;
 extern sem_t* sem_procesos_en_ready;
 extern sem_t sem_procesos_en_ready_global;
+extern pthread_mutex_t mutex_quantum;
 
 void agregar_a_ready(t_pcb* pcb);
 t_pcb* seleccionar_proceso_cmn();
+void mover_a_cola_correcta(t_pcb* pcb);
+void reubicar_en_cola(t_pcb* pcb, int nueva_prioridad);
 void heredar_prioridad(t_mutex_simulado* mutex, uint32_t pid_bloqueado);
 void restaurar_prioridad(t_mutex_simulado* mutex);
 t_pcb* obtener_proceso_en_exec();
