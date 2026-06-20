@@ -14,15 +14,20 @@ char* ip_kmemory;
 char* puerto_kmemory;
 int socket_kmemory;
 
-char* ip_memorystick;
-char* puerto_memorystick;
-int socket_memorystick;
+
+t_info_ms lista_ms[MAX_MS];
+int num_ms = 0;
 
 char* puerto_kinterrupt;
 int socket_interrupt;
 volatile int hay_interrupcion = 0;
 
 int cpu_id;
+
+
+uint32_t segment_max_size;
+t_segmento tabla_segmentos[MAX_SEGMENTOS];
+int num_segmentos = 0;
 
 
 uint32_t leer_reg(t_registros_cpu* ctx, char* nombre) {
@@ -54,6 +59,156 @@ void escribir_reg(t_registros_cpu* ctx, char* nombre, uint32_t valor) {
     if (strcmp(nombre, "DI") == 0)  { ctx->di  = valor; return; }
 }
 
+
+// 
+
+static int tamanio_reg(char* nombre) {
+    if (strcmp(nombre, "AX") == 0 || strcmp(nombre, "BX") == 0 ||
+        strcmp(nombre, "CX") == 0 || strcmp(nombre, "DX") == 0) return 1;
+    return 4;
+}
+
+bool traducir_direccion(uint32_t dir_logica, uint32_t tam, uint32_t* dir_fisica) {
+    int num_seg = dir_logica / segment_max_size;
+    uint32_t desplazamiento = dir_logica % segment_max_size;
+
+    if (num_seg >= num_segmentos || desplazamiento + tam > tabla_segmentos[num_seg].limite) {
+        return false;
+    }
+
+    *dir_fisica = tabla_segmentos[num_seg].base + desplazamiento;
+    return true;
+}
+
+void enviar_segfault(int pid) {
+    t_paquete* p = crear_paquete();
+    p->codigo_operacion = SEG_FAULT;
+    agregar_a_paquete(p, &pid, sizeof(int));
+    enviar_paquete(p, socket_kscheduler);
+    eliminar_paquete(p);
+}
+
+// busca el índice del MS que contiene dir_fisica
+static int buscar_ms(uint32_t dir_fisica) {
+    for (int i = 0; i < num_ms; i++) {
+        if (dir_fisica >= lista_ms[i].base_fisica &&
+            dir_fisica <  lista_ms[i].base_fisica + lista_ms[i].tamanio)
+            return i;
+    }
+    return -1;
+}
+
+void leer_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* dest) {
+    int i = buscar_ms(dir_fisica);
+    uint32_t dir_local = dir_fisica - lista_ms[i].base_fisica;
+    uint32_t espacio   = lista_ms[i].tamanio - dir_local;
+
+    if (tam <= espacio) {
+        // todo el acceso cae en un solo MS
+        int op = LEER_MEMORIA;
+        send(lista_ms[i].socket, &op, sizeof(int), 0);
+        send(lista_ms[i].socket, &dir_local, sizeof(uint32_t), 0);
+        send(lista_ms[i].socket, &tam, sizeof(uint32_t), 0);
+        recv(lista_ms[i].socket, dest, tam, MSG_WAITALL);
+    } else {
+        // el acceso cruza al MS siguiente
+        uint32_t tam1 = espacio;
+        uint32_t tam2 = tam - espacio;
+        uint32_t dir2 = 0; // el siguiente MS empieza desde 0
+
+        int op = LEER_MEMORIA;
+        send(lista_ms[i].socket, &op, sizeof(int), 0);
+        send(lista_ms[i].socket, &dir_local, sizeof(uint32_t), 0);
+        send(lista_ms[i].socket, &tam1, sizeof(uint32_t), 0);
+        recv(lista_ms[i].socket, dest, tam1, MSG_WAITALL);
+
+        op = LEER_MEMORIA;
+        send(lista_ms[i + 1].socket, &op, sizeof(int), 0);
+        send(lista_ms[i + 1].socket, &dir2, sizeof(uint32_t), 0);
+        send(lista_ms[i + 1].socket, &tam2, sizeof(uint32_t), 0);
+        recv(lista_ms[i + 1].socket, (char*)dest + tam1, tam2, MSG_WAITALL);
+    }
+    log_info(logger, "## Lectura de %d bytes desde dirección física %d", tam, dir_fisica);
+}
+
+void escribir_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* src) {
+    int i = buscar_ms(dir_fisica);
+    uint32_t dir_local = dir_fisica - lista_ms[i].base_fisica;
+    uint32_t espacio   = lista_ms[i].tamanio - dir_local;
+
+    if (tam <= espacio) {
+        // todo el acceso cae en un solo MS
+        int op = ESCRIBIR_MEMORIA;
+        send(lista_ms[i].socket, &op, sizeof(int), 0);
+        send(lista_ms[i].socket, &dir_local, sizeof(uint32_t), 0);
+        send(lista_ms[i].socket, &tam, sizeof(uint32_t), 0);
+        send(lista_ms[i].socket, src, tam, 0);
+        int ok;
+        recv(lista_ms[i].socket, &ok, sizeof(int), MSG_WAITALL);
+    } else {
+        // el acceso cruza al MS siguiente
+        uint32_t tam1 = espacio;
+        uint32_t tam2 = tam - espacio;
+        uint32_t dir2 = 0;
+
+        int op = ESCRIBIR_MEMORIA;
+        send(lista_ms[i].socket, &op, sizeof(int), 0);
+        send(lista_ms[i].socket, &dir_local, sizeof(uint32_t), 0);
+        send(lista_ms[i].socket, &tam1, sizeof(uint32_t), 0);
+        send(lista_ms[i].socket, src, tam1, 0);
+        int ok;
+        recv(lista_ms[i].socket, &ok, sizeof(int), MSG_WAITALL);
+
+        op = ESCRIBIR_MEMORIA;
+        send(lista_ms[i + 1].socket, &op, sizeof(int), 0);
+        send(lista_ms[i + 1].socket, &dir2, sizeof(uint32_t), 0);
+        send(lista_ms[i + 1].socket, &tam2, sizeof(uint32_t), 0);
+        send(lista_ms[i + 1].socket, (char*)src + tam1, tam2, 0);
+        recv(lista_ms[i + 1].socket, &ok, sizeof(int), MSG_WAITALL);
+    }
+    log_info(logger, "## Escritura de %d bytes en dirección física %d", tam, dir_fisica);
+}
+
+void conectar_memory_sticks(t_modulo mi_credencial) {
+    int n;
+    recv(socket_kmemory, &n, sizeof(int), MSG_WAITALL);
+    num_ms = 0;
+    uint32_t base = 0;
+    for (int i = 0; i < n && i < MAX_MS; i++) {
+        int ip_len;
+        char ip[64] = {0};
+        recv(socket_kmemory, &ip_len, sizeof(int), MSG_WAITALL);
+        recv(socket_kmemory, ip, ip_len, MSG_WAITALL);
+
+        int puerto_len;
+        char puerto[16] = {0};
+        recv(socket_kmemory, &puerto_len, sizeof(int), MSG_WAITALL);
+        recv(socket_kmemory, puerto, puerto_len, MSG_WAITALL);
+
+        int tamanio;
+        recv(socket_kmemory, &tamanio, sizeof(int), MSG_WAITALL);
+
+        int sock = crear_conexion(ip, puerto);
+        if (sock == -1) {
+            log_error(logger, "No se pudo conectar al Memory Stick %d (%s:%s)", i, ip, puerto);
+            continue;
+        }
+        send(sock, &mi_credencial, sizeof(int), 0);
+        send(sock, &cpu_id, sizeof(int), 0);
+        int ok = 0;
+        recv(sock, &ok, sizeof(int), MSG_WAITALL);
+
+        lista_ms[num_ms].socket      = sock;
+        lista_ms[num_ms].tamanio     = (uint32_t)tamanio;
+        lista_ms[num_ms].base_fisica = base;
+        base += (uint32_t)tamanio;
+        num_ms++;
+
+        log_info(logger, "## Memory Stick %d conectado (%s:%s, %d bytes, base física %d)",
+                 num_ms - 1, ip, puerto, tamanio, lista_ms[num_ms - 1].base_fisica);
+    }
+    log_info(logger, "## %d Memory Stick(s) conectados en total", num_ms);
+}
 
 void* escuchar_interrupciones(void* arg) {
     while (1) {
@@ -224,6 +379,58 @@ void ciclo_cpu(void) {
             eliminar_paquete(p);
             seguir_ejecutando = false;
 
+        // 
+        } else if (strcmp(partes[0], "MOV_IN") == 0) {
+            uint32_t dir_logica = leer_reg(&contexto, "SI");
+            uint32_t tam = tamanio_reg(partes[1]);
+            uint32_t dir_fisica;
+            if (!traducir_direccion(dir_logica, tam, &dir_fisica)) {
+                log_info(logger, "## PID: %d - SEGFAULT en MOV_IN (dir lógica: %d)", pid, dir_logica);
+                enviar_segfault(pid);
+                guardar_al_salir = false;
+                seguir_ejecutando = false;
+            } else {
+                uint32_t valor = 0;
+                leer_bytes_ms(dir_fisica, tam, &valor);
+                escribir_reg(&contexto, partes[1], valor);
+            }
+
+        } else if (strcmp(partes[0], "MOV_OUT") == 0) {
+            uint32_t dir_logica = leer_reg(&contexto, "DI");
+            uint32_t tam = tamanio_reg(partes[1]);
+            uint32_t dir_fisica;
+            if (!traducir_direccion(dir_logica, tam, &dir_fisica)) {
+                log_info(logger, "## PID: %d - SEGFAULT en MOV_OUT (dir lógica: %d)", pid, dir_logica);
+                enviar_segfault(pid);
+                guardar_al_salir = false;
+                seguir_ejecutando = false;
+            } else {
+                uint32_t valor = leer_reg(&contexto, partes[1]);
+                escribir_bytes_ms(dir_fisica, tam, &valor);
+            }
+
+        } else if (strcmp(partes[0], "COPY_MEM") == 0) {
+            uint32_t tam = leer_reg(&contexto, partes[1]);
+            uint32_t dir_origen = leer_reg(&contexto, "SI");
+            uint32_t dir_destino = leer_reg(&contexto, "DI");
+            uint32_t fis_origen, fis_destino;
+            if (!traducir_direccion(dir_origen, tam, &fis_origen)) {
+                log_info(logger, "## PID: %d - SEGFAULT en COPY_MEM origen (dir lógica: %d)", pid, dir_origen);
+                enviar_segfault(pid);
+                guardar_al_salir = false;
+                seguir_ejecutando = false;
+            } else if (!traducir_direccion(dir_destino, tam, &fis_destino)) {
+                log_info(logger, "## PID: %d - SEGFAULT en COPY_MEM destino (dir lógica: %d)", pid, dir_destino);
+                enviar_segfault(pid);
+                guardar_al_salir = false;
+                seguir_ejecutando = false;
+            } else {
+                void* buf = malloc(tam);
+                leer_bytes_ms(fis_origen, tam, buf);
+                escribir_bytes_ms(fis_destino, tam, buf);
+                free(buf);
+            }
+
         } else if (strcmp(partes[0], "EXIT") == 0) {
             t_paquete* p = crear_paquete();
             p->codigo_operacion = EXIT; // cambiar acá
@@ -266,9 +473,24 @@ t_registros_cpu pedir_contexto(int pid) {
     eliminar_paquete(paquete);
 
     t_registros_cpu contexto;
-    int tamanio_contexto;
-    void* buffer = recibir_buffer(&tamanio_contexto, socket_kmemory);
-    memcpy(&contexto, buffer, sizeof(t_registros_cpu));
+    int tamanio_buffer;
+    void* buffer = recibir_buffer(&tamanio_buffer, socket_kmemory);
+
+    int offset = 0;
+    memcpy(&contexto, buffer + offset, sizeof(t_registros_cpu));
+    offset += sizeof(t_registros_cpu);
+
+    // 
+    num_segmentos = 0;
+    if (tamanio_buffer > offset) {
+        memcpy(&num_segmentos, buffer + offset, sizeof(int));
+        offset += sizeof(int);
+        for (int i = 0; i < num_segmentos && i < MAX_SEGMENTOS; i++) {
+            memcpy(&tabla_segmentos[i], buffer + offset, sizeof(t_segmento));
+            offset += sizeof(t_segmento);
+        }
+    }
+
     free(buffer);
     return contexto;
 }
@@ -373,6 +595,8 @@ int main(int argc, char* argv[]) {
        return EXIT_FAILURE;
    }
 
+   // KM manda la lista de MSes justo después del handshake
+   conectar_memory_sticks(mi_credencial);
 
     // conexion canal de interrupciones (KS)
    socket_interrupt = crear_conexion(ip_kscheduler, puerto_kinterrupt);
@@ -410,46 +634,6 @@ int main(int argc, char* argv[]) {
    }
 
 
-    // conexion a memory_stick
-   socket_memorystick = crear_conexion(ip_memorystick, puerto_memorystick);
-   if (socket_memorystick == -1) {
-       log_error(logger, "No se pudo conectar al memory stick");
-       close(socket_kscheduler);
-       close(socket_interrupt);
-       close(socket_kmemory);
-       return EXIT_FAILURE;
-   }
-   log_info(logger, "Conectado al memory stick");
-
-
-   if (send(socket_memorystick, &mi_credencial, sizeof(int), 0) == -1) {
-       log_error(logger, "Error al enviar identificacion al memory stick");
-       close(socket_kscheduler);
-       close(socket_interrupt);
-       close(socket_kmemory);
-       close(socket_memorystick);
-       return EXIT_FAILURE;
-   }
-   if (send(socket_memorystick, &cpu_id, sizeof(int), 0) == -1) {
-       log_error(logger, "Error al enviar cpu_id al memory stick");
-       close(socket_kscheduler);
-       close(socket_interrupt);
-       close(socket_kmemory);
-       close(socket_memorystick);
-       return EXIT_FAILURE;
-   }
-   confirmacion = 0;
-   if (recv(socket_memorystick, &confirmacion, sizeof(int), 0) > 0 && confirmacion == 1) {
-       log_info(logger, "Handshake exitoso con memory stick");
-   } else {
-       log_error(logger, "Error en handshake con memory stick");
-       close(socket_kscheduler);
-       close(socket_interrupt);
-       close(socket_kmemory);
-       close(socket_memorystick);
-       return EXIT_FAILURE;
-   }
-
    pthread_t hilo_interrupt;
    pthread_create(&hilo_interrupt, NULL, escuchar_interrupciones, NULL);
    pthread_detach(hilo_interrupt);
@@ -459,7 +643,7 @@ int main(int argc, char* argv[]) {
    close(socket_kscheduler);
    close(socket_interrupt);
    close(socket_kmemory);
-   close(socket_memorystick);
+   for (int i = 0; i < num_ms; i++) close(lista_ms[i].socket);
    log_destroy(logger);
    config_destroy(config);
 
@@ -482,8 +666,8 @@ void obtener_config(char* path_config) {
    ip_kmemory = config_get_string_value(config, "IP_KMEMORY");
    puerto_kmemory = config_get_string_value(config, "PUERTO_KMEMORY");
 
-   ip_memorystick = config_get_string_value(config, "IP_MEMORYSTICK");
-   puerto_memorystick = config_get_string_value(config, "PUERTO_MEMORYSTICK");
+   // ip y puerto del Memory Stick ya no vienen del config, los manda el Kernel memory al conectarse
 
    log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
+   segment_max_size = config_get_int_value(config, "SEGMENT_MAX_SIZE"); 
 }

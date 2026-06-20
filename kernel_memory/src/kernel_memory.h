@@ -4,13 +4,14 @@
 #include <utils/hello.h>
 #include <utils/utils.h>
 #include <pthread.h>
+#include <commons/string.h>
 
 // Proceso gestionado por el Kernel Memory
 typedef struct {
     int pid;
     char* path;
     t_registros_cpu contexto;
-    // t_list* segmentos;  // TODO Issue 3: tabla de segmentos
+    t_list* segmentos;
 } t_proceso_km;
 
 // Un Memory Stick conectado, representado como una franja del espacio de memoria global.
@@ -24,18 +25,24 @@ typedef struct {
     pthread_mutex_t mutex; // serializa el acceso al socket (evita mensajes entrelazados)
 } t_memory_stick_info;
 
+typedef struct {
+    uint32_t base;
+    uint32_t limite;
+} t_hueco;
+
 // Variables globales
 extern t_config* config;
 extern t_log* logger;
 extern t_log_level log_level;
 extern char* puerto_escucha;
-extern t_list* procesos;     // Issue 3: lista de procesos gestionados
-extern pthread_mutex_t mutex_procesos;
-
+extern t_list* lista_procesos;
+extern t_list* lista_huecos;
+extern char* allocation_strategy;
+extern t_list* cpus_conectadas;
+extern sem_t sem_cpus_libres;
 extern t_list* memory_sticks;        // lista de t_memory_stick_info* ordenada por dir_inicio
 extern uint32_t memoria_total;       // suma de los tamaños de todos los MS conectados
 extern pthread_mutex_t mutex_ms;     // protege memory_sticks y memoria_total
-
 extern int socket_scheduler;         // socket hacia el Kernel Scheduler (para notificaciones)
 
 // Configuración
@@ -43,6 +50,14 @@ void obtener_config();
 
 // Loop que acepta conexiones de CPU, Kernel Scheduler y Memory Sticks
 void aceptar_clientes_km(int socket_servidor);
+void atender_cliente(int socket_cliente, char* tipo_cliente);
+
+// Gestión de segmentos y procesos
+t_hueco* encontrar_hueco(uint32_t tamano);
+int crear_proceso(int pid, char* path);
+int crear_segmento(int pid, int id_seg, uint32_t tamano);
+void eliminar_segmento(int pid, int id_seg);
+void finalizar_proceso(int pid);
 
 // Gestión de Memory Sticks
 t_memory_stick_info* encontrar_memory_stick(uint32_t dir_fisica, uint32_t* dir_local);
