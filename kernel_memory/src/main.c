@@ -126,12 +126,81 @@ static void manejar_cpu_km(int socket, int cpu_id) {
     int cod_op;
     while ((cod_op = recibir_operacion(socket)) != -1) {
         switch (cod_op) {
-            case PEDIR_INSTRUCCIONES: {}
-                // Issue 3: leer línea `pc` del archivo de pseudocódigo y devolverla
-            case PEDIR_CONTEXTO: {}
-                //  Issue 3: retornar tabla de segmentos + registros del proceso
-            case GUARDAR_CONTEXTO: {}
-                // Issue 3: actualizar registros del proceso con los que envió la CPU
+            case PEDIR_INSTRUCCIONES: {
+                int pid;
+                uint32_t pc;
+                
+                recv(socket, &pid, sizeof(int), MSG_WAITALL);
+                recv(socket, &pc, sizeof(uint32_t), MSG_WAITALL);
+
+                char* instruccion = obtener_instruccion(pid, pc);
+
+                if (instruccion != NULL) {
+                    log_info(logger, "## PID: %d - Obtener instruccion: %d Instruccion: %s", pid, pc, instruccion);
+                    
+                    uint32_t length = strlen(instruccion) + 1; 
+                    send(socket, &length, sizeof(uint32_t), 0);
+                    send(socket, instruccion, length, 0);
+                    
+                    free(instruccion);
+                } else {
+                    uint32_t length = 0;
+                    send(socket, &length, sizeof(uint32_t), 0);
+                }
+                break;
+            }
+case PEDIR_CONTEXTO: {
+                int pid_pedido;
+                recv(socket, &pid_pedido, sizeof(int), MSG_WAITALL);
+
+                t_proceso_km* proc = NULL;
+                for (int i = 0; i < list_size(lista_procesos); i++) {
+                    t_proceso_km* p = list_get(lista_procesos, i);
+                    if (p->pid == pid_pedido) {
+                        proc = p;
+                        break;
+                    }
+                }
+
+                if (proc != NULL) {
+                    send(socket, &(proc->registros), sizeof(t_registros), 0);
+
+                    int cant_seg = list_size(proc->segmentos);
+                    send(socket, &cant_seg, sizeof(int), 0);
+
+                    for (int i = 0; i < cant_seg; i++) {
+                        t_segmento* seg = list_get(proc->segmentos, i);
+                        send(socket, &(seg->id_segmento), sizeof(int), 0);
+                        send(socket, &(seg->base), sizeof(uint32_t), 0);
+                        send(socket, &(seg->limite), sizeof(uint32_t), 0);
+                    }
+                } else {
+                    log_error(logger, "PEDIR_CONTEXTO: No se encontro el PID %d", pid_pedido);
+                }
+                break;
+            }
+
+            case GUARDAR_CONTEXTO: {
+                int pid_guardar;
+                recv(socket, &pid_guardar, sizeof(int), MSG_WAITALL);
+
+                t_proceso_km* proc = NULL;
+                for (int i = 0; i < list_size(lista_procesos); i++) {
+                    t_proceso_km* p = list_get(lista_procesos, i);
+                    if (p->pid == pid_guardar) {
+                        proc = p;
+                        break;
+                    }
+                }
+
+                if (proc != NULL) {
+                    recv(socket, &(proc->registros), sizeof(t_registros), MSG_WAITALL);
+                    log_debug(logger, "Contexto actualizado para PID %d", pid_guardar);
+                } else {
+                    log_error(logger, "GUARDAR_CONTEXTO: No se encontro el PID %d", pid_guardar);
+                }
+                break;
+            }
             default:
                 log_warning(logger, "Operacion %d no reconocida de CPU %d", cod_op, cpu_id);
                 break;
@@ -458,11 +527,147 @@ int crear_segmento(int pid, int id_seg, uint32_t tamano) {
 }
 
 void eliminar_segmento(int pid, int id_seg) {
-    // Implementación futura
+    t_proceso_km* proceso = NULL;
+
+    for (int i = 0; i < list_size(lista_procesos); i++) {
+        t_proceso_km* p = list_get(lista_procesos, i);
+        if (p->pid == pid) {
+            proceso = p;
+            break;
+        }
+    }
+
+    if (proceso == NULL) {
+        log_error(logger, "eliminar_segmento: No se encontro el proceso con PID %d", pid);
+        return; 
+    }
+
+    t_segmento* segmento_a_eliminar = NULL;
+    int index_segmento = -1;
+
+    for (int i = 0; i < list_size(proceso->segmentos); i++) {
+        t_segmento* seg = list_get(proceso->segmentos, i);
+        if (seg->id_segmento == id_seg) {
+            segmento_a_eliminar = seg;
+            index_segmento = i;
+            break;
+        }
+    }
+
+    if (segmento_a_eliminar == NULL) {
+        log_error(logger, "eliminar_segmento: No se encontro el segmento %d en el PID %d", id_seg, pid);
+        return;
+    }
+
+    list_remove(proceso->segmentos, index_segmento);
+
+    t_hueco* nuevo_hueco = malloc(sizeof(t_hueco));
+    nuevo_hueco->base = segmento_a_eliminar->base;
+    nuevo_hueco->limite = segmento_a_eliminar->limite;
+
+    list_add(lista_huecos, nuevo_hueco);
+
+    free(segmento_a_eliminar);
+
+    log_info(logger, "PID: %d - Segmento %d eliminado. Espacio liberado (Base: %d, Tamaño: %d)",
+             pid, id_seg, nuevo_hueco->base, nuevo_hueco->limite);
 }
 
 void finalizar_proceso(int pid) {
-    // Implementación futura
+    t_proceso_km* proceso = NULL;
+    int index_proceso = -1;
+
+    for (int i = 0; i < list_size(lista_procesos); i++) {
+        t_proceso_km* p = list_get(lista_procesos, i);
+        if (p->pid == pid) {
+            proceso = p;
+            index_proceso = i;
+            break;
+        }
+    }
+
+    if (proceso == NULL) {
+        log_error(logger, "finalizar_proceso: No se encontro el proceso con PID %d", pid);
+        return;
+    }
+
+    list_remove(lista_procesos, index_proceso);
+
+    while (!list_is_empty(proceso->segmentos)) {
+        t_segmento* seg = list_remove(proceso->segmentos, 0);
+        
+        t_hueco* nuevo_hueco = malloc(sizeof(t_hueco));
+        nuevo_hueco->base = seg->base;
+        nuevo_hueco->limite = seg->limite;
+        list_add(lista_huecos, nuevo_hueco);
+
+        free(seg);
+    }
+    list_destroy(proceso->segmentos);
+
+    if (proceso->segmentos_suspendidos != NULL) {
+        while (!list_is_empty(proceso->segmentos_suspendidos)) {
+            t_segmento_suspendido* susp = list_remove(proceso->segmentos_suspendidos, 0);
+            
+            while (!list_is_empty(susp->bloques_swap)) {
+                int* nro_bloque = list_remove(susp->bloques_swap, 0);
+                liberar_bloque_swap(*nro_bloque);
+                free(nro_bloque);
+            }
+            list_destroy(susp->bloques_swap);
+            free(susp);
+        }
+        list_destroy(proceso->segmentos_suspendidos);
+    }
+
+    free(proceso->path);
+    free(proceso);
+
+    log_info(logger, "## PID: %d - Proceso Finalizado y estructuras liberadas", pid);
+}
+
+char* obtener_instruccion(int pid, uint32_t pc) {
+    t_proceso_km* proceso = NULL;
+
+    for (int i = 0; i < list_size(lista_procesos); i++) {
+        t_proceso_km* p = list_get(lista_procesos, i);
+        if (p->pid == pid) {
+            proceso = p;
+            break;
+        }
+    }
+
+    if (proceso == NULL) {
+        log_error(logger, "obtener_instruccion: No se encontro el PID %d", pid);
+        return NULL;
+    }
+
+    char path_completo[256];
+    snprintf(path_completo, sizeof(path_completo), "%s/%s", ruta_scripts, proceso->path);
+
+    FILE* archivo = fopen(path_completo, "r");
+    if (archivo == NULL) {
+        log_error(logger, "No se pudo abrir el archivo de pseudocodigo: %s", path_completo);
+        return NULL;
+    }
+
+    char linea[256];
+    uint32_t linea_actual = 0;
+    char* instruccion_encontrada = NULL;
+
+    while (fgets(linea, sizeof(linea), archivo) != NULL) {
+        if (linea_actual == pc) {
+            linea[strcspn(linea, "\n")] = 0; 
+            instruccion_encontrada = string_duplicate(linea);
+            break;
+        }
+        linea_actual++;
+    }
+    fclose(archivo);
+
+    usleep(instruction_delay * 1000); 
+
+    return instruccion_encontrada;
 }
 
 void inicializar_bloques_swap() {

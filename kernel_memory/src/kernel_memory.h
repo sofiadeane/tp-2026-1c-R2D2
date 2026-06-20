@@ -14,12 +14,27 @@ typedef struct {
     t_list* bloques_swap; // numeros de bloque, en orden
 } t_segmento_suspendido;
 
+
+typedef struct {
+    uint32_t PC;
+    uint8_t AX;
+    uint8_t BX;
+    uint8_t CX;
+    uint8_t DX;
+    uint32_t EAX;
+    uint32_t EBX;
+    uint32_t ECX;
+    uint32_t EDX;
+    uint32_t SI;
+    uint32_t DI;
+} __attribute__((packed)) t_registros;
 typedef struct {
     int pid;
     char* path;
     t_registros_cpu contexto;
     t_list* segmentos;             // segmentos activos en memoria principal (viajan a la CPU)
     t_list* segmentos_suspendidos; // segmentos movidos a SWAP (t_segmento_suspendido*)
+    t_registros registros;
 } t_proceso_km;
 
 // Un Memory Stick conectado, representado como una franja del espacio de memoria global.
@@ -71,6 +86,7 @@ int crear_proceso(int pid, char* path);
 int crear_segmento(int pid, int id_seg, uint32_t tamano);
 void eliminar_segmento(int pid, int id_seg);
 void finalizar_proceso(int pid);
+char* obtener_instruccion(int pid, uint32_t pc);
 
 // Gestión de bloques de SWAP
 void inicializar_bloques_swap();
