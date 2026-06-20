@@ -436,7 +436,7 @@ void ciclo_cpu(void) {
 
         } else if (strcmp(partes[0], "EXIT") == 0) {
             t_paquete* p = crear_paquete();
-            p->codigo_operacion = EXIT; // cambiar acá
+            p->codigo_operacion = FIN_PROCESO;
             agregar_a_paquete(p, &pid, sizeof(int));
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
@@ -459,7 +459,7 @@ void ciclo_cpu(void) {
         if (hay_interrupcion) {
             hay_interrupcion = 0;
             t_paquete* p = crear_paquete();
-            p->codigo_operacion = READY; // ACÁ TAMBIÉN
+            p->codigo_operacion = INTERRUPCION;
             agregar_a_paquete(p, &pid, sizeof(int));
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);

@@ -41,8 +41,14 @@ int num_colas;                      // Número de niveles de prioridad
 char** queues_algorithms;           // Algoritmo para cada cola
 pthread_mutex_t* mutexes_ready;     // Array de mutexes
 sem_t* sem_procesos_en_ready;       // Array de semáforos
-sem_t sem_procesos_en_ready_global; 
+sem_t sem_procesos_en_ready_global;
 pthread_mutex_t mutex_quantum;
+
+// Serializa los pedidos sincronicos a Kernel Memory (CREAR_SEGMENTO/ELIMINAR_SEGMENTO)
+// para que la respuesta no se la "robe" el hilo de hilo_escucha_memoria.
+pthread_mutex_t mutex_pedido_km;
+sem_t sem_resultado_km;
+int resultado_pedido_km;
 
 t_cpu* obtener_proxima_cpu_libre();
 
@@ -146,6 +152,9 @@ void inicializar_colas_ready() {
     }
     sem_init(&sem_procesos_en_ready_global, 0, 0);
     pthread_mutex_init(&mutex_quantum, NULL);
+
+    pthread_mutex_init(&mutex_pedido_km, NULL);
+    sem_init(&sem_resultado_km, 0, 0);
 }
 
 void mover_a_cola_correcta(t_pcb* pcb) {
@@ -283,6 +292,11 @@ void* hilo_escucha_memoria(void* arg) {
         switch (cod_op) {
             case CORRUPCION_MEMORIA:
                 bsod();
+                break;
+            case SEGMENTO_CREADO:
+            case SEGMENTO_ELIMINADO:
+                recv(socket_kernel_memory, &resultado_pedido_km, sizeof(int), MSG_WAITALL);
+                sem_post(&sem_resultado_km);
                 break;
             case -1:
                 log_error(logger, "Se perdio la conexion con Kernel Memory.");
@@ -960,6 +974,28 @@ void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
 }
 
 // recibe una operacion que mandó la CPU y la rutea al handler correcto
+// Le vuelve a mandar el mismo proceso a la misma CPU que hizo la syscall de memoria
+// (las syscalls de memoria no bloquean al proceso, según el enunciado).
+void devolver_proceso_a_cpu(int socket_cpu, uint32_t pid) {
+    t_pcb* pcb = buscar_pcb_por_pid(pid);
+    if (pcb == NULL) return;
+
+    pthread_mutex_lock(&mutex_cpus);
+    t_cpu* cpu = NULL;
+    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu* c = list_get(cpus_conectadas, i);
+        if (c->socket == socket_cpu) {
+            cpu = c;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&mutex_cpus);
+
+    if (cpu == NULL) return;
+
+    enviar_pcb_a_cpu(cpu, pcb);
+}
+
 void manejar_op_cpu(int socket, int op_code) {
     if (op_code == MUTEX_LOCK || op_code == MUTEX_UNLOCK) {
         // la CPU manda: PID (uint32_t) + nombre del mutex (string)
@@ -1005,12 +1041,51 @@ void manejar_op_cpu(int socket, int op_code) {
             log_info(logger, "## (%d) STDIN: pendiente de implementar", pid);
 
         } else if (strcmp(syscall, "MEM_ALLOC") == 0) {
-            // TODO: reenviar a KM y devolver respuesta a CPU
-            log_info(logger, "## (%d) MEM_ALLOC: pendiente de implementar", pid);
+            int id_seg = *(int*) list_get(datos, 2);
+            uint32_t tam = *(uint32_t*) list_get(datos, 3);
+
+            pthread_mutex_lock(&mutex_pedido_km);
+
+            t_paquete* pedido = crear_paquete();
+            pedido->codigo_operacion = CREAR_SEGMENTO;
+            agregar_a_paquete(pedido, &pid, sizeof(uint32_t));
+            agregar_a_paquete(pedido, &id_seg, sizeof(int));
+            agregar_a_paquete(pedido, &tam, sizeof(uint32_t));
+            enviar_paquete(pedido, socket_kernel_memory);
+            eliminar_paquete(pedido);
+
+            sem_wait(&sem_resultado_km);
+            int resultado = resultado_pedido_km;
+
+            pthread_mutex_unlock(&mutex_pedido_km);
+
+            if (resultado == 0) {
+                log_info(logger, "## (%d) Segmento %d creado", pid, id_seg);
+            } else {
+                log_error(logger, "## (%d) No se pudo crear el segmento %d", pid, id_seg);
+            }
+
+            devolver_proceso_a_cpu(socket, pid);
 
         } else if (strcmp(syscall, "MEM_FREE") == 0) {
-            // TODO: reenviar a KM
-            log_info(logger, "## (%d) MEM_FREE: pendiente de implementar", pid);
+            int id_seg = *(int*) list_get(datos, 2);
+
+            pthread_mutex_lock(&mutex_pedido_km);
+
+            t_paquete* pedido = crear_paquete();
+            pedido->codigo_operacion = ELIMINAR_SEGMENTO;
+            agregar_a_paquete(pedido, &pid, sizeof(uint32_t));
+            agregar_a_paquete(pedido, &id_seg, sizeof(int));
+            enviar_paquete(pedido, socket_kernel_memory);
+            eliminar_paquete(pedido);
+
+            sem_wait(&sem_resultado_km);
+
+            pthread_mutex_unlock(&mutex_pedido_km);
+
+            log_info(logger, "## (%d) Segmento %d eliminado", pid, id_seg);
+
+            devolver_proceso_a_cpu(socket, pid);
 
         } else {
             log_warning(logger, "## (%d) Syscall desconocida: %s", pid, syscall);

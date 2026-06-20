@@ -79,11 +79,10 @@ static void manejar_kernel_scheduler(int socket) {
     while ((cod_op = recibir_operacion(socket)) != -1) {
         switch (cod_op) {
             case INICIAR_PROCESO: {
-                // TODO Issue 3: crear t_proceso_km con pid y path
                 t_list* datos = recibir_paquete(socket);
                 uint32_t* pid = list_get(datos, 0);
                 char*    path = list_get(datos, 1);
-                log_info(logger, "INICIAR_PROCESO PID %d path '%s' (TODO Issue 3)", *pid, path);
+                crear_proceso((int)*pid, path);
                 list_destroy_and_destroy_elements(datos, free);
                 break;
             }
@@ -107,6 +106,34 @@ static void manejar_kernel_scheduler(int socket) {
                 int cod_resp = PROCESO_DESSUSPENDIDO;
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &pid, sizeof(int), 0);
+                break;
+            }
+            case CREAR_SEGMENTO: {
+                t_list* datos = recibir_paquete(socket);
+                uint32_t pid   = *(uint32_t*) list_get(datos, 0);
+                int id_seg     = *(int*)      list_get(datos, 1);
+                uint32_t tam   = *(uint32_t*) list_get(datos, 2);
+                list_destroy_and_destroy_elements(datos, free);
+
+                int resultado = crear_segmento((int)pid, id_seg, tam);
+
+                int cod_resp = SEGMENTO_CREADO;
+                send(socket, &cod_resp, sizeof(int), 0);
+                send(socket, &resultado, sizeof(int), 0);
+                break;
+            }
+            case ELIMINAR_SEGMENTO: {
+                t_list* datos = recibir_paquete(socket);
+                uint32_t pid = *(uint32_t*) list_get(datos, 0);
+                int id_seg   = *(int*)      list_get(datos, 1);
+                list_destroy_and_destroy_elements(datos, free);
+
+                eliminar_segmento((int)pid, id_seg);
+
+                int cod_resp = SEGMENTO_ELIMINADO;
+                int resultado = 0;
+                send(socket, &cod_resp, sizeof(int), 0);
+                send(socket, &resultado, sizeof(int), 0);
                 break;
             }
             default:
