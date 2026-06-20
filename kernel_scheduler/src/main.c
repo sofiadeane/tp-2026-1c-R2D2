@@ -61,6 +61,7 @@ bool proceso_sigue_en_ejecucion(int pid){
 }
 
 void agregar_a_ready(t_pcb* pcb);
+void crear_nuevo_proceso(char* path, int prioridad);
 t_pcb* seleccionar_proceso_cmn();
 void desalojar_por_prioridad(t_pcb* pcb_desalojado);
 t_pcb* obtener_proceso_en_exec();
@@ -447,8 +448,52 @@ void crear_proceso_inicial(char* path) {
     enviar_paquete(paquete, socket_kernel_memory);
     eliminar_paquete(paquete);
 
-    sem_post(&sem_procesos_en_new); 
+    sem_post(&sem_procesos_en_new);
 }
+
+// Crea un nuevo proceso a pedido de INIT_PROC (syscall desde CPU)
+// Asigna el siguiente PID disponible y lo manda a la cola NEW
+void crear_nuevo_proceso(char* path, int prioridad) {
+    uint32_t nuevo_pid = 1;
+    pthread_mutex_lock(&mutex_lista_todos_pcb);
+    for (int i = 0; i < list_size(lista_todos_pcb); i++) {
+        t_pcb* p = list_get(lista_todos_pcb, i);
+        if (p->pid >= nuevo_pid) nuevo_pid = p->pid + 1;
+    }
+    pthread_mutex_unlock(&mutex_lista_todos_pcb);
+
+    t_pcb* nuevo_pcb = malloc(sizeof(t_pcb));
+    nuevo_pcb->pid = nuevo_pid;
+    nuevo_pcb->prioridad = prioridad;
+    nuevo_pcb->estado = NEW;
+    nuevo_pcb->program_counter = 0;
+    nuevo_pcb->socket_cpu_asignada = -1;
+    nuevo_pcb->cpu_socket = -1;
+    nuevo_pcb->tiempo_inicio_exec = 0;
+    nuevo_pcb->quantum_restante = rr_quantum;
+    nuevo_pcb->cola_original = prioridad;
+    nuevo_pcb->motivo_desalojo = 0;
+
+    log_info(logger, "## (%d) Se crea el proceso - Estado: NEW", nuevo_pid);
+
+    pthread_mutex_lock(&mutex_lista_todos_pcb);
+    list_add(lista_todos_pcb, nuevo_pcb);
+    pthread_mutex_unlock(&mutex_lista_todos_pcb);
+
+    pthread_mutex_lock(&mutex_new);
+    queue_push(cola_new, nuevo_pcb);
+    pthread_mutex_unlock(&mutex_new);
+
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = INICIAR_PROCESO;
+    agregar_a_paquete(paquete, &(nuevo_pcb->pid), sizeof(uint32_t));
+    agregar_a_paquete(paquete, path, strlen(path) + 1);
+    enviar_paquete(paquete, socket_kernel_memory);
+    eliminar_paquete(paquete);
+
+    sem_post(&sem_procesos_en_new);
+}
+
 void* controlador_quantum(void* arg) {
     t_quantum_args* args = (t_quantum_args*)arg;
     
@@ -928,6 +973,60 @@ void manejar_op_cpu(int socket, int op_code) {
             manejar_mutex_unlock(socket, pid, nombre);
 
         list_destroy_and_destroy_elements(datos, free);
+
+    } else if (op_code == SYSCALL) {
+        // La CPU mandó una syscall: PID + nombre_syscall + parámetros opcionales
+        t_list* datos = recibir_paquete(socket);
+        uint32_t pid = *(uint32_t*) list_get(datos, 0);
+        char* syscall = (char*) list_get(datos, 1);
+
+        log_info(logger, "## (%d) - Solicito syscall: %s", pid, syscall);
+
+        if (strcmp(syscall, "INIT_PROC") == 0) {
+            char* path = (char*) list_get(datos, 2);
+            int prioridad = *(int*) list_get(datos, 3);
+            log_info(logger, "## (%d) Creando nuevo proceso: %s con prioridad %d", pid, path, prioridad);
+            crear_nuevo_proceso(path, prioridad);
+
+        } else if (strcmp(syscall, "EXIT") == 0) {
+            t_pcb* pcb = buscar_pcb_por_pid(pid);
+            if (pcb != NULL) finalizar_proceso(pcb, "EXIT");
+
+        } else if (strcmp(syscall, "SLEEP") == 0) {
+            // TODO: bloquear proceso, enviar pedido al módulo IO correspondiente
+            log_info(logger, "## (%d) SLEEP: pendiente de implementar bloqueo de proceso", pid);
+
+        } else if (strcmp(syscall, "STDOUT") == 0) {
+            // TODO: bloquear proceso, enviar datos al módulo IO para imprimir
+            log_info(logger, "## (%d) STDOUT: pendiente de implementar", pid);
+
+        } else if (strcmp(syscall, "STDIN") == 0) {
+            // TODO: bloquear proceso, solicitar entrada al módulo IO
+            log_info(logger, "## (%d) STDIN: pendiente de implementar", pid);
+
+        } else if (strcmp(syscall, "MEM_ALLOC") == 0) {
+            // TODO: reenviar a KM y devolver respuesta a CPU
+            log_info(logger, "## (%d) MEM_ALLOC: pendiente de implementar", pid);
+
+        } else if (strcmp(syscall, "MEM_FREE") == 0) {
+            // TODO: reenviar a KM
+            log_info(logger, "## (%d) MEM_FREE: pendiente de implementar", pid);
+
+        } else {
+            log_warning(logger, "## (%d) Syscall desconocida: %s", pid, syscall);
+        }
+
+        list_destroy_and_destroy_elements(datos, free);
+
+        // Confirmar a CPU que la syscall fue recibida
+        t_paquete* respuesta = crear_paquete();
+        respuesta->codigo_operacion = SYSCALL_OK;
+        int ok = 1;
+        agregar_a_paquete(respuesta, &ok, sizeof(int));
+        enviar_paquete(respuesta, socket);
+        eliminar_paquete(respuesta);
+
+        log_info(logger, "## (%d) - Syscall %s confirmada", pid, syscall);
     }
 }
 

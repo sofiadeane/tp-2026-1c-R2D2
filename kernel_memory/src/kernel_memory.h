@@ -46,6 +46,8 @@ typedef struct {
     uint32_t tamanio;   // bytes que puede almacenar
     uint32_t dir_inicio;// primera dirección física global que le corresponde
     pthread_mutex_t mutex; // serializa el acceso al socket (evita mensajes entrelazados)
+    char ip[64];        // IP de escucha del MS (para informarle a las CPUs)
+    char puerto[16];    // puerto de escucha del MS
 } t_memory_stick_info;
 
 typedef struct {

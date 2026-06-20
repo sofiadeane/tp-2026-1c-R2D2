@@ -40,9 +40,21 @@ int main(void) {
         return EXIT_FAILURE;
     }
 
+    // Leer IP y puerto propios del config (KM los reenvía a las CPUs para que se conecten)
+    char* mi_ip     = config_get_string_value(config, "IP");
+    char* mi_puerto = config_get_string_value(config, "PUERTO_ESCUCHA");
+
     int tipo = MEMSTICK;
     send(socket_kernel_memory, &tipo, sizeof(int), 0);
     send(socket_kernel_memory, &tamanio_memoria, sizeof(int), 0);
+
+    // Enviar IP y puerto de escucha para que KM pueda informarlos a las CPUs
+    int ip_len     = strlen(mi_ip) + 1;
+    int puerto_len = strlen(mi_puerto) + 1;
+    send(socket_kernel_memory, &ip_len,     sizeof(int), 0);
+    send(socket_kernel_memory, mi_ip,       ip_len,      0);
+    send(socket_kernel_memory, &puerto_len, sizeof(int), 0);
+    send(socket_kernel_memory, mi_puerto,   puerto_len,  0);
 
     int ok;
     recv(socket_kernel_memory, &ok, sizeof(int), 0);

@@ -6,6 +6,9 @@ t_config* config;
 t_log* logger;
 t_log_level log_level;
 
+// Requerida por utils.c pero no usada directamente por CPU
+sem_t sem_cpus_libres;
+
 char* ip_kscheduler;
 char* puerto_kscheduler;
 int socket_kscheduler;

@@ -4,6 +4,10 @@
 t_config* config;
 t_log* logger;
 t_log_level log_level;
+
+// Requerida por utils.c pero no usada directamente por SWAP
+sem_t sem_cpus_libres;
+
 char* ip_kernelmem;
 char* puerto_kernelmem;
 int socket_kmem;

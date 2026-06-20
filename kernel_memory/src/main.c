@@ -239,6 +239,21 @@ static void* hilo_cliente(void* arg) {
         case CPU: {
             int ok = 1;
             send(args->socket, &ok, sizeof(int), 0);
+            // Enviar lista de Memory Sticks para que la CPU se conecte directamente a cada uno
+            pthread_mutex_lock(&mutex_ms);
+            int n = list_size(memory_sticks);
+            send(args->socket, &n, sizeof(int), 0);
+            for (int i = 0; i < n; i++) {
+                t_memory_stick_info* ms = list_get(memory_sticks, i);
+                int ip_len     = strlen(ms->ip) + 1;
+                int puerto_len = strlen(ms->puerto) + 1;
+                send(args->socket, &ip_len,      sizeof(int), 0);
+                send(args->socket, ms->ip,        ip_len,     0);
+                send(args->socket, &puerto_len,  sizeof(int), 0);
+                send(args->socket, ms->puerto,    puerto_len, 0);
+                send(args->socket, &ms->tamanio, sizeof(int), 0);
+            }
+            pthread_mutex_unlock(&mutex_ms);
             manejar_cpu_km(args->socket, args->id);
             break;
         }
@@ -362,14 +377,22 @@ static void manejar_memory_stick(int socket, int tamanio) {
     memStick->tamanio = (uint32_t)tamanio;
     pthread_mutex_init(&memStick->mutex, NULL);
 
+    // Recibir IP y puerto de escucha del MS (para poder informarlos a las CPUs)
+    int ip_len = 0;
+    recv(socket, &ip_len, sizeof(int), MSG_WAITALL);
+    recv(socket, memStick->ip, ip_len, MSG_WAITALL);
+    int puerto_len = 0;
+    recv(socket, &puerto_len, sizeof(int), MSG_WAITALL);
+    recv(socket, memStick->puerto, puerto_len, MSG_WAITALL);
+
     pthread_mutex_lock(&mutex_ms);
     memStick->dir_inicio = memoria_total; //le digo "vos arrancas cndo termina el ultimo mstick"
     memoria_total       += memStick->tamanio; // recalculo el final de la lista
     list_add(memory_sticks, memStick); // y lo agrego a mi indice
     pthread_mutex_unlock(&mutex_ms);
 
-    log_info(logger, "## Memory Stick de %d bytes conectado (dir. %d - %d)",
-             memStick->tamanio,
+    log_info(logger, "## Memory Stick de %d bytes conectado en %s:%s (dir. %d - %d)",
+             memStick->tamanio, memStick->ip, memStick->puerto,
              memStick->dir_inicio,
              memStick->dir_inicio + memStick->tamanio - 1);
 
