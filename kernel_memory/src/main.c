@@ -56,7 +56,7 @@ int main(int argc, char* argv[]) {
 }
 
 void obtener_config() {
-    config = config_create("src/kernel_memory.config");
+    config = config_create("kernel_memory.config");
     if (!config) {
         printf("Error al cargar la configuracion\n");
         exit(1);
