@@ -43,9 +43,17 @@ typedef enum {
     PEDIR_CONTEXTO,
     GUARDAR_CONTEXTO,
     MUTEX_LOCK,
-    MUTEX_UNLOCK
+    MUTEX_UNLOCK,
+    SEG_FAULT 
 } op_code;
 
+#define MAX_SEGMENTOS 256
+
+typedef struct {
+    int      id_segmento;
+    uint32_t base;
+    uint32_t limite;
+} t_segmento;
 
 typedef struct {
     int size;
