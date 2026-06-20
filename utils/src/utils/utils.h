@@ -112,3 +112,5 @@ t_list* recibir_paquete(int socket_cliente);
 void* manejar_cliente(void*args);
 void aceptar_conexiones(int socket_servidor);
 void atender_cliente(int socket_cliente, char* tipo_cliente);
+
+uint32_t minimo_entre(uint32_t a, uint32_t b);

@@ -449,3 +449,7 @@ t_cpu* registrar_cpu(int socket, int cpu_id) {
 
     return nueva_cpu;
 }
+
+uint32_t minimo_entre(uint32_t a, uint32_t b) {
+    return a < b ? a : b;
+}
