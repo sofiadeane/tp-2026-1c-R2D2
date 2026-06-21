@@ -586,6 +586,12 @@ void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
             }
             break;
             
+        case SEG_FAULT:
+            log_info(logger, "## (%d) - Fin de proceso por SEG_FAULT", pcb_actualizado->pid);
+            sem_post(&sem_grado_multiprogramacion);
+            free(pcb_actualizado);
+            break;
+
         case FIN_PROCESO:
             log_info(logger, "## (%d) - Fin de proceso", pcb_actualizado->pid);
             sem_post(&sem_grado_multiprogramacion);
@@ -1147,6 +1153,19 @@ void manejar_op_cpu(int socket, int op_code) {
         eliminar_paquete(respuesta);
 
         log_info(logger, "## (%d) - Syscall %s confirmada", pid, syscall);
+
+    } else if (op_code == SEG_FAULT) {
+        t_list* datos = recibir_paquete(socket);
+        uint32_t pid = *(uint32_t*) list_get(datos, 0);
+        list_destroy_and_destroy_elements(datos, free);
+
+        t_pcb* pcb = buscar_pcb_por_pid(pid);
+        if (pcb == NULL) {
+            log_warning(logger, "## (%d) SEG_FAULT: PCB no encontrado", pid);
+            return;
+        }
+
+        recibir_pcb_de_cpu(pcb, SEG_FAULT);
 
     } else if (op_code == FIN_PROCESO || op_code == INTERRUPCION) {
         t_list* datos = recibir_paquete(socket);

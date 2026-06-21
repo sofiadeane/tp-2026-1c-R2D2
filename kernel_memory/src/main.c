@@ -410,9 +410,15 @@ static void manejar_memory_stick(int socket, int tamanio) {
     recv(socket, memStick->puerto, puerto_len, MSG_WAITALL);
 
     pthread_mutex_lock(&mutex_ms);
-    memStick->dir_inicio = memoria_total; //le digo "vos arrancas cndo termina el ultimo mstick"
-    memoria_total       += memStick->tamanio; // recalculo el final de la lista
-    list_add(memory_sticks, memStick); // y lo agrego a mi indice
+    memStick->dir_inicio = memoria_total;
+    memoria_total       += memStick->tamanio;
+    list_add(memory_sticks, memStick);
+
+    // Registrar el espacio del MS como hueco libre
+    t_hueco* nuevo_hueco = malloc(sizeof(t_hueco));
+    nuevo_hueco->base   = memStick->dir_inicio;
+    nuevo_hueco->limite = memStick->tamanio;
+    list_add(lista_huecos, nuevo_hueco);
     pthread_mutex_unlock(&mutex_ms);
 
     log_info(logger, "## Memory Stick de %d bytes conectado en %s:%s (dir. %d - %d)",
@@ -556,18 +562,30 @@ int crear_segmento(int pid, int id_seg, uint32_t tamano) {
     if (hueco != NULL) {
         t_segmento* nuevo_segmento = malloc(sizeof(t_segmento));
         nuevo_segmento->id_segmento = id_seg;
-        nuevo_segmento->base = hueco->base;
-        nuevo_segmento->limite = tamano;
+        nuevo_segmento->base        = hueco->base;
+        nuevo_segmento->limite      = tamano;
 
-        hueco->base += tamano;
+        t_proceso_km* proceso = NULL;
+        for (int i = 0; i < list_size(lista_procesos); i++) {
+            t_proceso_km* p = list_get(lista_procesos, i);
+            if (p->pid == pid) { proceso = p; break; }
+        }
+        if (proceso == NULL) {
+            log_error(logger, "crear_segmento: PID %d no encontrado", pid);
+            free(nuevo_segmento);
+            return -1;
+        }
+        list_add(proceso->segmentos, nuevo_segmento);
+
+        hueco->base   += tamano;
         hueco->limite -= tamano;
-        
-        if(hueco->limite == 0) {
-            // Remover hueco vacío de la lista
+        if (hueco->limite == 0) {
+            list_remove_element(lista_huecos, hueco);
+            free(hueco);
         }
 
-        log_info(logger, "## PID: %d - Segmento Creado %d Tamaño: %d", pid, id_seg, tamano);
-        return 0; 
+        log_info(logger, "## PID: %d - Segmento %d creado en base %d, tamaño %d", pid, id_seg, nuevo_segmento->base, tamano);
+        return 0;
     } else {
         // Lógica de compactación o error por falta de espacio 
         return -1; 
