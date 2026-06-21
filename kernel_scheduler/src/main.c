@@ -784,10 +784,6 @@ void* hilo_escucha_io(void* arg) {
         int pid = (int)pedido->pcb->pid;
         send(mod->socket, &pid, sizeof(int), 0);
 
-        int tipo_len = strlen(pedido->tipo) + 1;
-        send(mod->socket, &tipo_len, sizeof(int), 0);
-        send(mod->socket, pedido->tipo, tipo_len, 0);
-
         if (strcmp(pedido->tipo, "SLEEP") == 0) {
             send(mod->socket, &pedido->param_int, sizeof(int), 0);
         } else if (strcmp(pedido->tipo, "STDIN") == 0) {
@@ -1029,16 +1025,43 @@ void manejar_op_cpu(int socket, int op_code) {
             if (pcb != NULL) finalizar_proceso(pcb, "EXIT");
 
         } else if (strcmp(syscall, "SLEEP") == 0) {
-            // TODO: bloquear proceso, enviar pedido al módulo IO correspondiente
-            log_info(logger, "## (%d) SLEEP: pendiente de implementar bloqueo de proceso", pid);
+            // la CPU manda cuántos milisegundos dormir (campo 2 del paquete)
+            int tiempo_ms = *(int*) list_get(datos, 2);
+            t_io_pedido* pedido = malloc(sizeof(t_io_pedido));
+            strncpy(pedido->tipo, "SLEEP", sizeof(pedido->tipo));
+            pedido->param_int = tiempo_ms;
+            pedido->param_str = NULL;
+            // pasa el proceso a BLOCK y lo encola en el módulo IO llamado "SLEEP"
+            t_pcb* pcb_sleep = buscar_pcb_por_pid(pid);
+            bloqueado_por_irse_a_io(pcb_sleep, "SLEEP", pedido);
+            log_info(logger, "## (%d) - SLEEP %d ms: proceso bloqueado", pid, tiempo_ms);
 
         } else if (strcmp(syscall, "STDOUT") == 0) {
-            // TODO: bloquear proceso, enviar datos al módulo IO para imprimir
-            log_info(logger, "## (%d) STDOUT: pendiente de implementar", pid);
+            // la CPU manda dirección lógica y tamaño del string a imprimir (campos 2 y 3)
+            // TODO: leer los bytes desde KM (dir_logica → KM → string real) antes de
+            //       pasárselo al módulo IO; por ahora bloqueamos el proceso sin dato
+            uint32_t dir_logica = *(uint32_t*) list_get(datos, 2);
+            uint32_t tam        = *(uint32_t*) list_get(datos, 3);
+            t_io_pedido* pedido = malloc(sizeof(t_io_pedido));
+            strncpy(pedido->tipo, "STDOUT", sizeof(pedido->tipo));
+            pedido->param_int = (int)tam;
+            pedido->param_str = NULL; // pendiente: leer de KM en dir_logica
+            t_pcb* pcb_stdout = buscar_pcb_por_pid(pid);
+            bloqueado_por_irse_a_io(pcb_stdout, "STDOUT", pedido);
+            log_info(logger, "## (%d) - STDOUT dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
 
         } else if (strcmp(syscall, "STDIN") == 0) {
-            // TODO: bloquear proceso, solicitar entrada al módulo IO
-            log_info(logger, "## (%d) STDIN: pendiente de implementar", pid);
+            // la CPU manda dirección lógica de destino y cantidad de chars a leer (campos 2 y 3)
+            // TODO: una vez que IO devuelve los chars, escribirlos en KM en dir_logica
+            uint32_t dir_logica = *(uint32_t*) list_get(datos, 2);
+            uint32_t tam        = *(uint32_t*) list_get(datos, 3);
+            t_io_pedido* pedido = malloc(sizeof(t_io_pedido));
+            strncpy(pedido->tipo, "STDIN", sizeof(pedido->tipo));
+            pedido->param_int = (int)tam;
+            pedido->param_str = NULL;
+            t_pcb* pcb_stdin = buscar_pcb_por_pid(pid);
+            bloqueado_por_irse_a_io(pcb_stdin, "STDIN", pedido);
+            log_info(logger, "## (%d) - STDIN dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
 
         } else if (strcmp(syscall, "MEM_ALLOC") == 0) {
             int id_seg = *(int*) list_get(datos, 2);
@@ -1102,6 +1125,22 @@ void manejar_op_cpu(int socket, int op_code) {
         eliminar_paquete(respuesta);
 
         log_info(logger, "## (%d) - Syscall %s confirmada", pid, syscall);
+
+    } else if (op_code == FIN_PROCESO || op_code == INTERRUPCION) {
+        t_list* datos = recibir_paquete(socket);
+        uint32_t pid = *(uint32_t*) list_get(datos, 0);
+        list_destroy_and_destroy_elements(datos, free);
+
+        t_pcb* pcb = buscar_pcb_por_pid(pid);
+        if (pcb == NULL) {
+            log_warning(logger, "## (%d) PCB no encontrado para FIN_PROCESO/INTERRUPCION", pid);
+            return;
+        }
+
+        recibir_pcb_de_cpu(pcb, op_code);
+
+    } else {
+        log_warning(logger, "## Operacion desconocida desde CPU: %d", op_code);
     }
 }
 
