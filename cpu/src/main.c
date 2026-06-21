@@ -72,14 +72,22 @@ static int tamanio_reg(char* nombre) {
 }
 
 bool traducir_direccion(uint32_t dir_logica, uint32_t tam, uint32_t* dir_fisica) {
-    int num_seg = dir_logica / segment_max_size;
+    int id_seg = dir_logica / segment_max_size;
     uint32_t desplazamiento = dir_logica % segment_max_size;
 
-    if (num_seg >= num_segmentos || desplazamiento + tam > tabla_segmentos[num_seg].limite) {
+    int idx = -1;
+    for (int i = 0; i < num_segmentos; i++) {
+        if (tabla_segmentos[i].id_segmento == id_seg) {
+            idx = i;
+            break;
+        }
+    }
+
+    if (idx == -1 || desplazamiento + tam > tabla_segmentos[idx].limite) {
         return false;
     }
 
-    *dir_fisica = tabla_segmentos[num_seg].base + desplazamiento;
+    *dir_fisica = tabla_segmentos[idx].base + desplazamiento;
     return true;
 }
 

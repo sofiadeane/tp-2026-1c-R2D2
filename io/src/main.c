@@ -94,24 +94,42 @@ int main(int argc, char* argv[]) {
         }
 
         peticion = pid;
-        log_info(logger, "## PID: %d - Inicio de IO", peticion);
 
-        // recibir parámetros y atender según tipo
-        if (strcmp(tipo_io, "STDIN") == 0) {
+        // El scheduler manda el tipo de operación antes de los parámetros.
+        // Esto permite que un módulo con nombre compuesto (ej: "STDIN_STDOUT")
+        // maneje tanto STDIN como STDOUT sin necesitar saber de antemano qué
+        // le va a llegar. El protocolo es: pid | op_len | operacion | params...
+        int op_len;
+        recv(socket_ksch, &op_len, sizeof(int), MSG_WAITALL);
+        char operacion[32] = {0};
+        recv(socket_ksch, operacion, op_len, MSG_WAITALL);
+
+        log_info(logger, "## PID: %d - Inicio de IO (%s)", peticion, operacion);
+
+        // Despachar según la operación recibida, no según tipo_io del argv.
+        // Así el mismo proceso puede ser reutilizado para múltiples tipos de IO.
+        if (strcmp(operacion, "STDIN") == 0) {
+            // KS manda cuántos bytes leer del dispositivo de entrada
             int longitud;
             recv(socket_ksch, &longitud, sizeof(int), MSG_WAITALL);
             atender_stdin(longitud);
 
-        } else if (strcmp(tipo_io, "STDOUT") == 0) {
+        } else if (strcmp(operacion, "STDOUT") == 0) {
+            // KS manda el tamaño y opcionalmente los bytes a imprimir.
+            // Si tamanio == 0 significa que KS todavía no tiene los datos
+            // (pendiente: leer de KM antes de enviar), se ignora sin crashear.
             int tamanio;
             recv(socket_ksch, &tamanio, sizeof(int), MSG_WAITALL);
-            char* mensaje = malloc(tamanio + 1);
-            recv(socket_ksch, mensaje, tamanio, MSG_WAITALL);
-            mensaje[tamanio] = '\0';
-            atender_stdout(mensaje, tamanio);
-            free(mensaje);
+            if (tamanio > 0) {
+                char* mensaje = malloc(tamanio + 1);
+                recv(socket_ksch, mensaje, tamanio, MSG_WAITALL);
+                mensaje[tamanio] = '\0';
+                atender_stdout(mensaje, tamanio);
+                free(mensaje);
+            }
 
-        } else if (strcmp(tipo_io, "SLEEP") == 0) {
+        } else if (strcmp(operacion, "SLEEP") == 0) {
+            // KS manda los milisegundos a dormir
             int tiempo_ms;
             recv(socket_ksch, &tiempo_ms, sizeof(int), MSG_WAITALL);
             atender_sleep(tiempo_ms);
@@ -119,7 +137,8 @@ int main(int argc, char* argv[]) {
 
         log_info(logger, "## PID: %d - Fin de IO", peticion);
 
-        // confirmar al Kernel que terminó
+        // Confirmar al Kernel que la operación terminó.
+        // El scheduler usa este ok para desbloquear el proceso y mandarlo a READY.
         int ok = 1;
         send(socket_ksch, &ok, sizeof(int), 0);
 

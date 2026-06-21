@@ -173,7 +173,7 @@ static void* hilo_cpu(void* arg) {
 
     atender_operaciones_memoria(cliente->socket);
 
-    log_info(logger, "## CPU %d desconectada", cliente->id);
+    log_warning(logger, "## CPU %d desconectada", cliente->id);
     close(cliente->socket);
     free(cliente->tipo);
     free(cliente);

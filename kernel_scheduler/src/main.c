@@ -763,11 +763,22 @@ int main(int argc, char* argv[]){
 t_io_modulo* buscar_modulo_io(char* nombre) {
     pthread_mutex_lock(&mutex_lista_io);
     t_io_modulo* resultado = NULL;
+    // match exacto primero
     for (int i = 0; i < list_size(lista_modulos_io); i++) {
         t_io_modulo* mod = list_get(lista_modulos_io, i);
         if (strcmp(mod->nombre, nombre) == 0) {
             resultado = mod;
             break;
+        }
+    }
+    // fallback: módulo cuyo nombre contiene la operación (ej: "STDIN_STDOUT" sirve para "STDIN")
+    if (resultado == NULL) {
+        for (int i = 0; i < list_size(lista_modulos_io); i++) {
+            t_io_modulo* mod = list_get(lista_modulos_io, i);
+            if (strstr(mod->nombre, nombre) != NULL) {
+                resultado = mod;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&mutex_lista_io);
@@ -792,15 +803,24 @@ void* hilo_escucha_io(void* arg) {
         // enviar el pedido al módulo IO por su socket
         int pid = (int)pedido->pcb->pid;
         send(mod->socket, &pid, sizeof(int), 0);
+        // enviar tipo de operación para que el módulo sepa qué hacer
+        int op_len = strlen(pedido->tipo) + 1;
+        send(mod->socket, &op_len, sizeof(int), 0);
+        send(mod->socket, pedido->tipo, op_len, 0);
 
         if (strcmp(pedido->tipo, "SLEEP") == 0) {
             send(mod->socket, &pedido->param_int, sizeof(int), 0);
         } else if (strcmp(pedido->tipo, "STDIN") == 0) {
             send(mod->socket, &pedido->param_int, sizeof(int), 0);
         } else if (strcmp(pedido->tipo, "STDOUT") == 0) {
-            send(mod->socket, &pedido->param_int, sizeof(int), 0);
-            send(mod->socket, pedido->param_str, pedido->param_int, 0);
-            free(pedido->param_str);
+            if (pedido->param_str != NULL) {
+                send(mod->socket, &pedido->param_int, sizeof(int), 0);
+                send(mod->socket, pedido->param_str, pedido->param_int, 0);
+                free(pedido->param_str);
+            } else {
+                int cero = 0;
+                send(mod->socket, &cero, sizeof(int), 0);
+            }
         }
         free(pedido);
 
@@ -978,6 +998,7 @@ void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
     send(socket_cpu, &ok, sizeof(int), 0);
 }
 
+
 // recibe una operacion que mandó la CPU y la rutea al handler correcto
 // Le vuelve a mandar el mismo proceso a la misma CPU que hizo la syscall de memoria
 // (las syscalls de memoria no bloquean al proceso, según el enunciado).
@@ -1142,8 +1163,6 @@ void manejar_op_cpu(int socket, int op_code) {
             log_warning(logger, "## (%d) Syscall desconocida: %s", pid, syscall);
         }
 
-        list_destroy_and_destroy_elements(datos, free);
-
         // Confirmar a CPU que la syscall fue recibida
         t_paquete* respuesta = crear_paquete();
         respuesta->codigo_operacion = SYSCALL_OK;
@@ -1153,6 +1172,8 @@ void manejar_op_cpu(int socket, int op_code) {
         eliminar_paquete(respuesta);
 
         log_info(logger, "## (%d) - Syscall %s confirmada", pid, syscall);
+
+        list_destroy_and_destroy_elements(datos, free);
 
     } else if (op_code == SEG_FAULT) {
         t_list* datos = recibir_paquete(socket);
