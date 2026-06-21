@@ -186,7 +186,6 @@ test_km_inicia() {
 test_ms_conecta_km() {
     titulo "Conectividad — Memory Stick se conecta a Kernel Memory"
 
-    # Este test necesita que la IP del MS sea localhost
     local ip_ms
     ip_ms=$(grep "^IP=" "$ROOT/memory_stick/memory_stick.config" | cut -d= -f2 | tr -d ' ')
     if [ "$ip_ms" != "127.0.0.1" ]; then
@@ -360,7 +359,6 @@ test_ms_servidor() {
 # CÓMO HABILITAR: quitar el bloque : <<'...' ... '...' del test que quieran correr.
 # ────────────────────────────────────────────────────────────────────────────────
 
-: <<'PLANI_PRE_0_DESHABILITADO'
 # ── PRUEBA OFICIAL: PLANI_PRE_0 ──────────────────────────────
 # Descripción: proceso orquestador que crea 5 sub-procesos usando INIT_PROC
 #   - INIT_PROC PLANI_PRE_1.prc 3  (x2)
@@ -393,10 +391,8 @@ test_plani_pre_0() {
 
     limpiar
 }
-PLANI_PRE_0_DESHABILITADO
 
 
-: <<'PLANI_PRE_1_DESHABILITADO'
 # ── PRUEBA OFICIAL: PLANI_PRE_1 ──────────────────────────────
 # Descripción: proceso con 2 bloques SET + SLEEP 20000ms
 #   SET AX 1, SET BX 1, SLEEP 20000, SET AX 1, SET BX 1, SLEEP 20000, EXIT
@@ -424,10 +420,8 @@ test_plani_pre_1() {
 
     limpiar
 }
-PLANI_PRE_1_DESHABILITADO
 
 
-: <<'PLANI_PRE_2_DESHABILITADO'
 # ── PRUEBA OFICIAL: PLANI_PRE_2 ──────────────────────────────
 # Descripción: CPU puro — bucle de 50 iteraciones con aritmética
 #   SET AX 50, SET BX 1, SUB AX BX, JNZ AX 1, EXIT
@@ -455,10 +449,8 @@ test_plani_pre_2() {
 
     limpiar
 }
-PLANI_PRE_2_DESHABILITADO
 
 
-: <<'PLANI_PRE_3_DESHABILITADO'
 # ── PRUEBA OFICIAL: PLANI_PRE_3 ──────────────────────────────
 # Descripción: sets de todos los registros (AX,BX,CX,DX,EAX,EBX,ECX,EDX,SI,DI)
 #              intercalados con SLEEP 100ms, repetidos 4 veces. EXIT.
@@ -486,7 +478,6 @@ test_plani_pre_3() {
 
     limpiar
 }
-PLANI_PRE_3_DESHABILITADO
 
 
 # ────────────────────────────────────────────────────────────────────────────────
@@ -519,7 +510,6 @@ PLANI_PRE_3_DESHABILITADO
 # MEMORIA_PRE_3 tiene además un SEG_FAULT conocido — se documenta en detalle abajo.
 # ────────────────────────────────────────────────────────────────────────────────
 
-: <<'MEMORIA_PRE_0_DESHABILITADO'
 # ── PRUEBA OFICIAL: MEMORIA_PRE_0 ────────────────────────────
 # Descripción: orquestador de memoria
 #   INIT_PROC MEMORIA_PRE_3.prc 1, SLEEP 10000, INIT_PROC MEMORIA_PRE_1.prc 2,
@@ -552,10 +542,8 @@ test_memoria_pre_0() {
 
     limpiar
 }
-MEMORIA_PRE_0_DESHABILITADO
 
 
-: <<'MEMORIA_PRE_1_DESHABILITADO'
 # ── PRUEBA OFICIAL: MEMORIA_PRE_1 ────────────────────────────
 # Descripción: alloc de 64 bytes, STDIN de 8 chars en dirección lógica 0, STDOUT, free
 #   NOOP, MEM_ALLOC 0 64, SET AX 0, SET BX 8, STDIN AX BX, (9 NOOPs), STDOUT AX BX,
@@ -589,10 +577,8 @@ test_memoria_pre_1() {
 
     limpiar
 }
-MEMORIA_PRE_1_DESHABILITADO
 
 
-: <<'MEMORIA_PRE_2_DESHABILITADO'
 # ── PRUEBA OFICIAL: MEMORIA_PRE_2 ────────────────────────────
 # Descripción: la más simple de memoria — alloc + una escritura + exit
 #   SET EAX 0, SET DI 16, MEM_ALLOC 0 16, MOV_OUT EAX, SET EBX 0, EXIT
@@ -625,10 +611,8 @@ test_memoria_pre_2() {
 
     limpiar
 }
-MEMORIA_PRE_2_DESHABILITADO
 
 
-: <<'MEMORIA_PRE_3_DESHABILITADO'
 # ── PRUEBA OFICIAL: MEMORIA_PRE_3 ────────────────────────────
 # Descripción: prueba compleja de memoria
 #   4 MEM_ALLOCs de 32 bytes (seg 0,1,2,3)
@@ -682,7 +666,55 @@ test_memoria_pre_3() {
 
     limpiar
 }
-MEMORIA_PRE_3_DESHABILITADO
+
+
+# ────────────────────────────────────────────────────────────────────────────────
+# PRUEBA EXTRA — HERENCIA DE PRIORIDADES
+# ────────────────────────────────────────────────────────────────────────────────
+#
+# Escenario:
+#   - HERENCIA_A (prioridad 3, baja): toma MUTEX1, duerme 3s, lo libera, EXIT
+#   - HERENCIA_B (prioridad 0, alta): duerme 1s (para que A tome el mutex primero),
+#     luego intenta tomar MUTEX1 → queda bloqueado → A hereda prioridad 0
+#   - Al liberarse el mutex, A recupera su prioridad original (3)
+#
+# Qué se verifica:
+#   1. Al menos 2 logs "Cambio de prioridad" en KS (herencia + restauración)
+#   2. Los 3 procesos terminan (orquestador + A + B)
+#
+# Requiere: KM + KS (CMN con al menos 4 colas) + CPU + IO (para SLEEP)
+# Config: PLANIFICATION_ALGORITHM=CMN, RECURSOS=[MUTEX1,...], QUEUE_PREEMPTION=TRUE
+# Tiempo esperado: ~15 segundos
+# ────────────────────────────────────────────────────────────────────────────────
+test_herencia_prioridades() {
+    titulo "HERENCIA DE PRIORIDADES — Mutex entre proceso baja y alta prioridad"
+
+    iniciar_km
+    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+
+    iniciar_ks "$PRUEBAS/HERENCIA_ORQ.prc"
+    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+
+    iniciar_cpu 1
+    iniciar_io "STDIN_STDOUT"
+    sleep 20
+
+    local cambios fin_count
+    cambios=$(grep -c "Cambio de prioridad" /tmp/test_ks.log 2>/dev/null || echo 0)
+    fin_count=$(grep -c "finalizó su ejecución" /tmp/test_ks.log 2>/dev/null || echo 0)
+
+    if [ "$cambios" -ge 2 ] && [ "$fin_count" -ge 3 ]; then
+        ok "Herencia de prioridades — $cambios cambios detectados, $fin_count/3 procesos terminaron"
+    elif [ "$cambios" -ge 2 ]; then
+        fail "Herencia detectada ($cambios cambios) pero solo $fin_count/3 procesos terminaron"
+    elif [ "$fin_count" -ge 3 ]; then
+        fail "Los 3 procesos terminaron pero no se detectó herencia ($cambios cambios de prioridad en KS log)"
+    else
+        fail "Sin herencia ($cambios cambios) y solo $fin_count/3 procesos terminaron"
+    fi
+
+    limpiar
+}
 
 
 # ── Menú principal ───────────────────────────────────────────
@@ -708,16 +740,27 @@ test_cpu_conecta
 test_io_conecta
 test_ms_servidor
 
+# ── Pruebas oficiales — Planificación ────────────────────────
+test_plani_pre_2
+test_plani_pre_3
+test_plani_pre_1
+test_plani_pre_0
+
+# ── Prueba extra ─────────────────────────────────────────────
+test_herencia_prioridades
+
+# ── Pruebas oficiales — Memoria ──────────────────────────────
+test_memoria_pre_2
+test_memoria_pre_1
+test_memoria_pre_3
+test_memoria_pre_0
+
 # ── Resumen ──────────────────────────────────────────────────
 echo ""
 echo -e "${AZUL}  ═══════════════════════════════════════════${RESET}"
 printf  "    Resultado: ${VERDE}%d OK${RESET}   ${ROJO}%d FAIL${RESET}   ${AMARILLO}%d SKIP${RESET}\n" \
         "$TESTS_OK" "$TESTS_FAIL" "$TESTS_SKIP"
 echo -e "${AZUL}  ═══════════════════════════════════════════${RESET}"
-echo ""
-echo -e "${AMARILLO}  Las pruebas oficiales están deshabilitadas.${RESET}"
-echo -e "${AMARILLO}  Para habilitarlas, quitar el bloque : <<'...' ... '...' del test.${RESET}"
-echo -e "${AMARILLO}  Requisito: implementar Issue 3 en kernel_memory/src/main.c${RESET}"
 echo ""
 echo -e "  ${AZUL}Logs en:${RESET} /tmp/test_km.log  /tmp/test_ks.log  /tmp/test_cpu.log"
 echo -e "           /tmp/test_ms.log  /tmp/test_io.log"
