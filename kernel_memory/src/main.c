@@ -154,78 +154,75 @@ static void manejar_cpu_km(int socket, int cpu_id) {
     while ((cod_op = recibir_operacion(socket)) != -1) {
         switch (cod_op) {
             case PEDIR_INSTRUCCIONES: {
-                int pid;
-                uint32_t pc;
-                
-                recv(socket, &pid, sizeof(int), MSG_WAITALL);
-                recv(socket, &pc, sizeof(uint32_t), MSG_WAITALL);
+                t_list* datos_instr = recibir_paquete(socket);
+                int pid      = *(int*)      list_get(datos_instr, 0);
+                uint32_t pc  = *(uint32_t*) list_get(datos_instr, 1);
+                list_destroy_and_destroy_elements(datos_instr, free);
 
                 char* instruccion = obtener_instruccion(pid, pc);
 
+                int dummy_op = PEDIR_INSTRUCCIONES;
+                send(socket, &dummy_op, sizeof(int), 0);
+
                 if (instruccion != NULL) {
                     log_info(logger, "## PID: %d - Obtener instruccion: %d Instruccion: %s", pid, pc, instruccion);
-                    
-                    uint32_t length = strlen(instruccion) + 1; 
-                    send(socket, &length, sizeof(uint32_t), 0);
+                    int length = strlen(instruccion) + 1;
+                    send(socket, &length, sizeof(int), 0);
                     send(socket, instruccion, length, 0);
-                    
                     free(instruccion);
                 } else {
-                    uint32_t length = 0;
-                    send(socket, &length, sizeof(uint32_t), 0);
+                    int length = 0;
+                    send(socket, &length, sizeof(int), 0);
                 }
                 break;
             }
-case PEDIR_CONTEXTO: {
-                int pid_pedido;
-                recv(socket, &pid_pedido, sizeof(int), MSG_WAITALL);
+            case PEDIR_CONTEXTO: {
+                t_list* datos_ctx = recibir_paquete(socket);
+                int pid_pedido = *(int*) list_get(datos_ctx, 0);
+                list_destroy_and_destroy_elements(datos_ctx, free);
 
                 t_proceso_km* proc = NULL;
                 for (int i = 0; i < list_size(lista_procesos); i++) {
                     t_proceso_km* p = list_get(lista_procesos, i);
-                    if (p->pid == pid_pedido) {
-                        proc = p;
-                        break;
-                    }
+                    if (p->pid == pid_pedido) { proc = p; break; }
                 }
 
                 if (proc != NULL) {
-                    send(socket, &(proc->registros), sizeof(t_registros), 0);
-
                     int cant_seg = list_size(proc->segmentos);
+                    int total = sizeof(t_registros_cpu) + sizeof(int) + cant_seg * sizeof(t_segmento);
+                    send(socket, &total, sizeof(int), 0);
+                    send(socket, &(proc->contexto), sizeof(t_registros_cpu), 0);
                     send(socket, &cant_seg, sizeof(int), 0);
-
                     for (int i = 0; i < cant_seg; i++) {
                         t_segmento* seg = list_get(proc->segmentos, i);
-                        send(socket, &(seg->id_segmento), sizeof(int), 0);
-                        send(socket, &(seg->base), sizeof(uint32_t), 0);
-                        send(socket, &(seg->limite), sizeof(uint32_t), 0);
+                        send(socket, seg, sizeof(t_segmento), 0);
                     }
                 } else {
                     log_error(logger, "PEDIR_CONTEXTO: No se encontro el PID %d", pid_pedido);
+                    int zero = 0;
+                    send(socket, &zero, sizeof(int), 0);
                 }
                 break;
             }
 
             case GUARDAR_CONTEXTO: {
-                int pid_guardar;
-                recv(socket, &pid_guardar, sizeof(int), MSG_WAITALL);
+                t_list* datos_gc = recibir_paquete(socket);
+                int pid_guardar          = *(int*)            list_get(datos_gc, 0);
+                t_registros_cpu* ctx_cpu = (t_registros_cpu*) list_get(datos_gc, 1);
 
                 t_proceso_km* proc = NULL;
                 for (int i = 0; i < list_size(lista_procesos); i++) {
                     t_proceso_km* p = list_get(lista_procesos, i);
-                    if (p->pid == pid_guardar) {
-                        proc = p;
-                        break;
-                    }
+                    if (p->pid == pid_guardar) { proc = p; break; }
                 }
 
                 if (proc != NULL) {
-                    recv(socket, &(proc->registros), sizeof(t_registros), MSG_WAITALL);
+                    memcpy(&(proc->contexto), ctx_cpu, sizeof(t_registros_cpu));
                     log_debug(logger, "Contexto actualizado para PID %d", pid_guardar);
                 } else {
                     log_error(logger, "GUARDAR_CONTEXTO: No se encontro el PID %d", pid_guardar);
                 }
+                list_destroy_and_destroy_elements(datos_gc, free);
                 break;
             }
             default:
@@ -541,6 +538,7 @@ t_hueco* encontrar_hueco(uint32_t tamano) {
 
 int crear_proceso(int pid, char* path) { 
     t_proceso_km* nuevo_proceso = malloc(sizeof(t_proceso_km));
+    memset(nuevo_proceso, 0, sizeof(t_proceso_km));
     nuevo_proceso->pid = pid;
     nuevo_proceso->path = string_duplicate(path);
     nuevo_proceso->segmentos = list_create();
@@ -692,8 +690,13 @@ char* obtener_instruccion(int pid, uint32_t pc) {
         return NULL;
     }
 
-    char path_completo[256];
-    snprintf(path_completo, sizeof(path_completo), "%s/%s", ruta_scripts, proceso->path);
+    char path_completo[512];
+    if (proceso->path[0] == '/') {
+        strncpy(path_completo, proceso->path, sizeof(path_completo) - 1);
+        path_completo[sizeof(path_completo) - 1] = '\0';
+    } else {
+        snprintf(path_completo, sizeof(path_completo), "%s/%s", ruta_scripts, proceso->path);
+    }
 
     FILE* archivo = fopen(path_completo, "r");
     if (archivo == NULL) {

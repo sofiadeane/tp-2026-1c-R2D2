@@ -14,6 +14,14 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PRUEBAS="$ROOT/plug-n-pray-pruebas-main"
 
+# ── Leer parámetros de config (no hardcodear puertos ni delays) ──
+PUERTO_KM=$(grep "^PUERTO_ESCUCHA" "$ROOT/kernel_memory/kernel_memory.config" 2>/dev/null | cut -d= -f2 | tr -d ' ')
+PUERTO_KS=$(grep "^PUERTO_ESCUCHA" "$ROOT/kernel_scheduler/src/scheduler.config" 2>/dev/null | cut -d= -f2 | tr -d ' ')
+INSTRUCTION_DELAY=$(grep "^INSTRUCTION_DELAY" "$ROOT/kernel_memory/kernel_memory.config" 2>/dev/null | cut -d= -f2 | tr -d ' ')
+PUERTO_KM=${PUERTO_KM:-8000}
+PUERTO_KS=${PUERTO_KS:-7000}
+INSTRUCTION_DELAY=${INSTRUCTION_DELAY:-500}
+
 # ── Colores ──────────────────────────────────────────────────
 VERDE='\033[0;32m'
 ROJO='\033[0;31m'
@@ -154,6 +162,12 @@ test_configs() {
             fail "Falta archivo oficial: $PRUEBAS/$prc.prc"
         fi
     done
+
+    # Advertir si INSTRUCTION_DELAY es grande (afecta duracion de todos los tests)
+    info "INSTRUCTION_DELAY=$INSTRUCTION_DELAY ms — PLANI_PRE_2 tardará ~$(( 152 * INSTRUCTION_DELAY / 1000 + 20 ))s, PLANI_PRE_3 ~$(( 44 * INSTRUCTION_DELAY / 1000 + 20 ))s"
+    if [ "$INSTRUCTION_DELAY" -ge 200 ]; then
+        info "ATENCION: INSTRUCTION_DELAY alto → tests lentos. Para pruebas rápidas: INSTRUCTION_DELAY=50 en kernel_memory.config"
+    fi
 }
 
 test_compilacion() {
@@ -170,11 +184,11 @@ test_compilacion() {
 # ── Tests de conectividad — funcionan en el estado actual ────
 
 test_km_inicia() {
-    titulo "Conectividad — Kernel Memory levanta en puerto 8000"
+    titulo "Conectividad — Kernel Memory levanta en puerto $PUERTO_KM"
 
     iniciar_km
 
-    if esperar_puerto 8000 12; then
+    if esperar_puerto "$PUERTO_KM" 12; then
         ok "Kernel Memory escucha en puerto 8000"
     else
         fail "Kernel Memory no levantó en 6 segundos (ver /tmp/test_km.log)"
@@ -194,7 +208,7 @@ test_ms_conecta_km() {
     fi
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then
+    if ! esperar_puerto "$PUERTO_KM" 12; then
         fail "KM no levantó, no se puede probar la conexión del Memory Stick"
         limpiar; return
     fi
@@ -215,14 +229,14 @@ test_ks_conecta_km() {
     titulo "Conectividad — Kernel Scheduler se conecta a Kernel Memory"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then
+    if ! esperar_puerto "$PUERTO_KM" 12; then
         fail "KM no levantó"
         limpiar; return
     fi
 
     # Usamos PLANI_PRE_2 como proceso inicial (el más simple, sin IO)
     iniciar_ks "$PRUEBAS/PLANI_PRE_2.prc"
-    if ! esperar_puerto 7000 12; then
+    if ! esperar_puerto "$PUERTO_KS" 12; then
         fail "Kernel Scheduler no levantó en 6 segundos (ver /tmp/test_ks.log)"
         limpiar; return
     fi
@@ -241,17 +255,17 @@ test_cpu_conecta() {
     titulo "Conectividad — CPU se conecta a KS y KM"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ks "$PRUEBAS/PLANI_PRE_2.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
     sleep 2
 
     local hs_ks hs_km
-    hs_ks=$(grep -c "Handshake exitoso con kernel scheduler" /tmp/test_cpu.log 2>/dev/null)
-    hs_km=$(grep -c "Handshake exitoso con kernel memory"    /tmp/test_cpu.log 2>/dev/null)
+    hs_ks=$(grep "Handshake exitoso con kernel scheduler" /tmp/test_cpu.log 2>/dev/null | wc -l)
+    hs_km=$(grep "Handshake exitoso con kernel memory"    /tmp/test_cpu.log 2>/dev/null | wc -l)
 
     if [ "$hs_ks" -ge 1 ] && [ "$hs_km" -ge 1 ]; then
         ok "CPU completó handshake con Kernel Scheduler y Kernel Memory"
@@ -270,10 +284,10 @@ test_io_conecta() {
     titulo "Conectividad — IO se conecta a Kernel Scheduler"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ks "$PRUEBAS/PLANI_PRE_2.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_io "STDIN_STDOUT"
     sleep 2
@@ -299,7 +313,7 @@ test_ms_servidor() {
     puerto_ms=$(grep "PUERTO_ESCUCHA" "$ROOT/memory_stick/memory_stick.config" | cut -d= -f2 | tr -d ' ')
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ms
     sleep 1
@@ -318,45 +332,13 @@ test_ms_servidor() {
 # PRUEBAS OFICIALES — PLANIFICACIÓN
 # ────────────────────────────────────────────────────────────────────────────────
 #
-# ESTADO: NO FUNCIONAN en la rama main actual.
+# ESTADO: IMPLEMENTADO. KM responde PEDIR_INSTRUCCIONES, PEDIR_CONTEXTO y GUARDAR_CONTEXTO.
 #
-# MOTIVO: kernel_memory/src/main.c no implementa las operaciones del Issue 3:
-#
-#   - PEDIR_INSTRUCCIONES (case vacío, cae al default: log_warning)
-#     → CPU llama a fetch() → envía PEDIR_INSTRUCCIONES → KM no responde nada
-#     → CPU queda colgada esperando recibir_buffer()
-#
-#   - PEDIR_CONTEXTO (case vacío)
-#     → CPU llama a pedir_contexto() antes de ejecutar → también queda colgada
-#
-#   - GUARDAR_CONTEXTO (case vacío)
-#
-#   - INICIAR_PROCESO (solo loguea, no crea t_proceso_km ni almacena el path)
-#     → KM no sabe de qué archivo leer instrucciones
-#
-# QUÉ IMPLEMENTAR para desbloquear estos tests (en kernel_memory/src/main.c):
-#
-#   case INICIAR_PROCESO:
-#       - Recibir pid + path del archivo .prc
-#       - Crear un t_proceso_km con esos datos
-#       - Guardar el proceso en lista_procesos
-#
-#   case PEDIR_INSTRUCCIONES:
-#       - Recibir pid + program_counter
-#       - Abrir el archivo .prc del proceso (SCRIPTS_BASEPATH + "/" + path)
-#       - Leer la línea número program_counter (base 0)
-#       - Enviar de vuelta: op_code PEDIR_INSTRUCCIONES + buffer con la instrucción
-#
-#   case PEDIR_CONTEXTO:
-#       - Recibir pid
-#       - Buscar el proceso en lista_procesos
-#       - Enviar: registros (t_registros_cpu) + tabla de segmentos del proceso
-#
-#   case GUARDAR_CONTEXTO:
-#       - Recibir pid + t_registros_cpu
-#       - Actualizar los registros del proceso en lista_procesos
-#
-# CÓMO HABILITAR: quitar el bloque : <<'...' ... '...' del test que quieran correr.
+# TIMEOUT: depende de INSTRUCTION_DELAY en kernel_memory.config (actualmente $INSTRUCTION_DELAY ms).
+#   - PLANI_PRE_2 (~152 fetches): ~$(( 152 * INSTRUCTION_DELAY / 1000 ))s solo de KM + overhead
+#   - PLANI_PRE_3 (~44 fetches): ~$(( 44 * INSTRUCTION_DELAY / 1000 ))s + 4×SLEEP 100ms
+#   - PLANI_PRE_1 (~7 fetches + 2×SLEEP 20s): ~$(( 7 * INSTRUCTION_DELAY / 1000 + 40 ))s
+#   Si los tests fallan por timeout, revisar INSTRUCTION_DELAY en kernel_memory.config.
 # ────────────────────────────────────────────────────────────────────────────────
 
 # ── PRUEBA OFICIAL: PLANI_PRE_0 ──────────────────────────────
@@ -372,17 +354,18 @@ test_plani_pre_0() {
     titulo "PLANI_PRE_0 — Orquestador (crea 5 procesos)"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ks "$PRUEBAS/PLANI_PRE_0.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
     iniciar_io "STDIN_STDOUT"
-    sleep 50
+    # PRE_1 (x2) domina: 7 fetches + 2×20s SLEEP. PRE_2 (x2): 152 fetches. PRE_3 (x1): 44 fetches.
+    sleep $(( (7 + 152) * INSTRUCTION_DELAY / 1000 + 55 ))
 
     local fin_count
-    fin_count=$(grep -c "Fin de proceso" /tmp/test_ks.log 2>/dev/null || echo 0)
+    fin_count=$(grep "Fin de proceso" /tmp/test_ks.log 2>/dev/null | wc -l)
     if [ "$fin_count" -ge 5 ]; then
         ok "PLANI_PRE_0 — los 5 procesos terminaron ($fin_count FIN_PROCESO en log de KS)"
     else
@@ -403,14 +386,15 @@ test_plani_pre_1() {
     titulo "PLANI_PRE_1 — SETs + 2 SLEEPs de 20 segundos"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ks "$PRUEBAS/PLANI_PRE_1.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
     iniciar_io "STDIN_STDOUT"
-    sleep 50
+    # 7 fetches de instrucciones + 2×SLEEP 20000ms
+    sleep $(( 7 * INSTRUCTION_DELAY / 1000 + 48 ))
 
     if grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
         ok "PLANI_PRE_1 — proceso terminó luego de 2 SLEEPs"
@@ -426,25 +410,25 @@ test_plani_pre_1() {
 # Descripción: CPU puro — bucle de 50 iteraciones con aritmética
 #   SET AX 50, SET BX 1, SUB AX BX, JNZ AX 1, EXIT
 # Requiere: KM + KS + CPU (sin IO, no tiene SLEEP)
-# Tiempo esperado: ~5-10 segundos (50 instrucciones × INSTRUCTION_DELAY=500ms en KM)
+# Tiempo esperado: ~152 × INSTRUCTION_DELAY/1000 segundos (SET AX 50, luego 50 iter × 3 fetch + EXIT)
 # Resultado esperado: FIN_PROCESO en log de KS
-# Nota: es la prueba más simple — primera en habilitar cuando Issue 3 esté implementado
 test_plani_pre_2() {
     titulo "PLANI_PRE_2 — Bucle CPU puro (50 iteraciones)"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ks "$PRUEBAS/PLANI_PRE_2.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    sleep 30
+    # ~152 fetches de instrucciones
+    sleep $(( 152 * INSTRUCTION_DELAY / 1000 + 20 ))
 
     if grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
         ok "PLANI_PRE_2 — 50 iteraciones completadas, proceso terminó"
     else
-        fail "PLANI_PRE_2 — proceso no terminó (KM respondió instrucciones: $(grep -c 'FETCH' /tmp/test_cpu.log 2>/dev/null || echo 0) fetches)"
+        fail "PLANI_PRE_2 — proceso no terminó (fetches en CPU: $(grep 'FETCH' /tmp/test_cpu.log 2>/dev/null | wc -l | tr -d ' ') fetches)"
     fi
 
     limpiar
@@ -455,20 +439,21 @@ test_plani_pre_2() {
 # Descripción: sets de todos los registros (AX,BX,CX,DX,EAX,EBX,ECX,EDX,SI,DI)
 #              intercalados con SLEEP 100ms, repetidos 4 veces. EXIT.
 # Requiere: KM + KS + CPU + IO (para SLEEP)
-# Tiempo esperado: ~5 segundos (4 × SLEEP 100ms)
+# Tiempo esperado: ~44 × INSTRUCTION_DELAY/1000 s + 3×SLEEP 100ms (4 bloques de 10 SETs + EXIT)
 # Resultado esperado: FIN_PROCESO, todos los registros guardados correctamente en KM
 test_plani_pre_3() {
     titulo "PLANI_PRE_3 — Todos los registros + SLEEP breve (4 repeticiones)"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ks "$PRUEBAS/PLANI_PRE_3.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
     iniciar_io "STDIN_STDOUT"
-    sleep 20
+    # ~44 fetches + 3×SLEEP 100ms
+    sleep $(( 44 * INSTRUCTION_DELAY / 1000 + 20 ))
 
     if grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
         ok "PLANI_PRE_3 — proceso terminó y todos los registros fueron procesados"
@@ -484,30 +469,17 @@ test_plani_pre_3() {
 # PRUEBAS OFICIALES — MEMORIA
 # ────────────────────────────────────────────────────────────────────────────────
 #
-# ESTADO: NO FUNCIONAN en la rama main actual.
+# ESTADO: IMPLEMENTADO en KM. Requieren además MEM_ALLOC/MEM_FREE en KS y Memory Stick.
 #
-# MOTIVO principal: mismo que planificación (Issue 3, KM no sirve instrucciones).
+# PRE-CONDICIONES:
+#   - SCRIPTS_BASEPATH en kernel_memory.config apunta al directorio de .prc (test_configs lo verifica)
+#   - SEGMENT_MAX_SIZE=128 en kernel_memory.config Y cpu.config (test_configs lo verifica)
+#   - IP=127.0.0.1 en memory_stick.config (test_configs lo verifica)
+#   - KS maneja MEM_ALLOC y MEM_FREE (los reenvía a KM y devuelve la respuesta a CPU)
 #
-# PROBLEMAS ADICIONALES específicos de memoria:
-#
-# 1. SCRIPTS_BASEPATH incorrecto en kernel_memory/src/kernel_memory.config:
-#      Actual:   /home/utnso/plug-n-pray-pruebas
-#      Correcto: /home/utnso/Documents/tp-2026-1c-R2D2/plug-n-pray-pruebas-main
-#    → Sin esto, KM no puede abrir los archivos .prc de los procesos.
-#
-# 2. SEGMENT_MAX_SIZE debe ser 128 en AMBOS archivos (según RESULTADOS.md):
-#      kernel_memory/src/kernel_memory.config: SEGMENT_MAX_SIZE=128
-#      cpu/cpu.config:                          SEGMENT_MAX_SIZE=128
-#    → Si no coinciden, traducir_direccion() en CPU calcula segmentos incorrectos.
-#
-# 3. MEM_ALLOC y MEM_FREE llegan a KS como SYSCALL pero KS no los maneja todavía.
-#    manejar_op_cpu() solo tiene casos para MUTEX_LOCK y MUTEX_UNLOCK.
-#    → KS debe agregar los casos "MEM_ALLOC" y "MEM_FREE" para reenviarlos a KM
-#      y luego devolver respuesta a CPU.
-#
-# 4. Memory Stick: cambiar IP=127.0.0.1 en memory_stick/memory_stick.config.
-#
-# MEMORIA_PRE_3 tiene además un SEG_FAULT conocido — se documenta en detalle abajo.
+# ⚠ SEG_FAULT conocido en MEMORIA_PRE_1 (prueba compleja): después de MEM_FREE 0 y 2 y
+#   un nuevo MEM_ALLOC 4 128, la CPU usa una tabla de segmentos vieja si PEDIR_CONTEXTO
+#   no la actualiza por quantum. Causa: traducir_direccion() falla para segmentos nuevos.
 # ────────────────────────────────────────────────────────────────────────────────
 
 # ── PRUEBA OFICIAL: MEMORIA_PRE_0 ────────────────────────────
@@ -520,20 +492,23 @@ test_memoria_pre_0() {
     titulo "MEMORIA_PRE_0 — Orquestador de memoria"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ms
     sleep 1  # dar tiempo al MS para registrarse antes de que lleguen KS y CPU
 
     iniciar_ks "$PRUEBAS/MEMORIA_PRE_0.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    iniciar_io "STDIN_STDOUT"
-    sleep 90  # MEMORIA_PRE_3 termina rápido (SEG_FAULT), PRE_1 y PRE_2 son más lentas
+    # PRE_2 (STDIN/STDOUT, 22 fetches) necesita IO con pipe, pero como orquestador IO es genérico
+    echo "hola1234" | (cd "$ROOT/io" && exec ./bin/io io.config "STDIN_STDOUT") > /tmp/test_io.log 2>&1 &
+    PIDS+=($!)
+    # PRE_1 es la más lenta: 28 fetches + SLEEP 5000ms
+    sleep $(( (28 + 22 + 6) * INSTRUCTION_DELAY / 1000 + 30 ))
 
     local fin_count
-    fin_count=$(grep -c "Fin de proceso" /tmp/test_ks.log 2>/dev/null || echo 0)
+    fin_count=$(grep "Fin de proceso" /tmp/test_ks.log 2>/dev/null | wc -l)
     if [ "$fin_count" -ge 3 ]; then
         ok "MEMORIA_PRE_0 — los 3 procesos terminaron"
     else
@@ -545,32 +520,33 @@ test_memoria_pre_0() {
 
 
 # ── PRUEBA OFICIAL: MEMORIA_PRE_1 ────────────────────────────
-# Descripción: alloc de 64 bytes, STDIN de 8 chars en dirección lógica 0, STDOUT, free
-#   NOOP, MEM_ALLOC 0 64, SET AX 0, SET BX 8, STDIN AX BX, (9 NOOPs), STDOUT AX BX,
-#   MEM_FREE 0, EXIT
-# Requiere: KM + MS + KS + CPU + IO ("STDIN_STDOUT")
-# Nota: IO debe leer de stdin. Se puede pasar texto via pipe: echo "texto" | ...
+# Descripción: prueba compleja de memoria (28 instrucciones)
+#   4×MEM_ALLOC 32 bytes (seg 0-3), 4×MOV_OUT, MEM_FREE 0 y 2, SLEEP 5000,
+#   MEM_ALLOC 4 128, MOV_OUT DI=512, 3×MOV_IN, EXIT
+# Requiere: KM + MS (>=256 bytes) + KS + CPU + IO (para SLEEP)
 # Config: SEGMENT_MAX_SIZE=128, SCRIPTS_BASEPATH correcto, IP MS=127.0.0.1
+# ⚠ SEG_FAULT conocido si PEDIR_CONTEXTO no actualiza tabla de segmentos por quantum
 test_memoria_pre_1() {
-    titulo "MEMORIA_PRE_1 — MEM_ALLOC + STDIN + STDOUT"
+    titulo "MEMORIA_PRE_1 — 4 allocs + MOV_OUTs + free + SLEEP + MOV_INs"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ms
     sleep 1
 
     iniciar_ks "$PRUEBAS/MEMORIA_PRE_1.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    # IO necesita leer de stdin: le pasamos 8 chars via proceso con pipe
-    echo "hola1234" | (cd "$ROOT/io" && exec ./bin/io io.config "STDIN_STDOUT") > /tmp/test_io.log 2>&1 &
-    PIDS+=($!)
-    sleep 20
+    iniciar_io "STDIN_STDOUT"  # necesario para SLEEP
+    # ~28 fetches + SLEEP 5000ms
+    sleep $(( 28 * INSTRUCTION_DELAY / 1000 + 15 ))
 
-    if grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
-        ok "MEMORIA_PRE_1 — proceso terminó (ALLOC + STDIN/STDOUT exitosos)"
+    if grep -q "SEG_FAULT\|SEGFAULT" /tmp/test_ks.log /tmp/test_cpu.log 2>/dev/null; then
+        fail "MEMORIA_PRE_1 — SEG_FAULT (tabla de segmentos no sincronizada entre KM y CPU)"
+    elif grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
+        ok "MEMORIA_PRE_1 — proceso terminó sin SEG_FAULT"
     else
         fail "MEMORIA_PRE_1 — proceso no terminó"
     fi
@@ -580,31 +556,31 @@ test_memoria_pre_1() {
 
 
 # ── PRUEBA OFICIAL: MEMORIA_PRE_2 ────────────────────────────
-# Descripción: la más simple de memoria — alloc + una escritura + exit
-#   SET EAX 0, SET DI 16, MEM_ALLOC 0 16, MOV_OUT EAX, SET EBX 0, EXIT
-# Requiere: KM + MS + KS + CPU (sin IO)
+# Descripción: alloc de 64 bytes, STDIN de 8 chars en dirección lógica 0, STDOUT, free (22 instrucciones)
+#   NOOP, MEM_ALLOC 0 64, SET AX 0, SET BX 8, STDIN AX BX, (11 NOOPs), STDOUT AX BX, MEM_FREE 0, EXIT
+# Requiere: KM + MS + KS + CPU + IO con stdin (echo "hola1234" | io)
 # Config: SEGMENT_MAX_SIZE=128, SCRIPTS_BASEPATH correcto, IP MS=127.0.0.1
-# Nota: primera prueba de memoria a habilitar; si MOV_OUT funciona sin SEG_FAULT,
-#       la traducción de direcciones entre CPU y KM está bien sincronizada.
 test_memoria_pre_2() {
-    titulo "MEMORIA_PRE_2 — MEM_ALLOC + MOV_OUT básico"
+    titulo "MEMORIA_PRE_2 — MEM_ALLOC + STDIN + STDOUT + MEM_FREE"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ms
     sleep 1
 
     iniciar_ks "$PRUEBAS/MEMORIA_PRE_2.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    sleep 15
+    # STDIN AX BX necesita IO con stdin; sin IO el proceso queda bloqueado esperando
+    echo "hola1234" | (cd "$ROOT/io" && exec ./bin/io io.config "STDIN_STDOUT") > /tmp/test_io.log 2>&1 &
+    PIDS+=($!)
+    # ~22 fetches
+    sleep $(( 22 * INSTRUCTION_DELAY / 1000 + 20 ))
 
-    if grep -q "SEG_FAULT\|SEGFAULT" /tmp/test_ks.log /tmp/test_cpu.log 2>/dev/null; then
-        fail "MEMORIA_PRE_2 — SEG_FAULT (SEGMENT_MAX_SIZE inconsistente entre KM y CPU, o PEDIR_CONTEXTO no devuelve tabla de segmentos)"
-    elif grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
-        ok "MEMORIA_PRE_2 — MEM_ALLOC y MOV_OUT completados sin SEG_FAULT"
+    if grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
+        ok "MEMORIA_PRE_2 — proceso terminó (ALLOC + STDIN/STDOUT + FREE exitosos)"
     else
         fail "MEMORIA_PRE_2 — proceso no terminó"
     fi
@@ -614,52 +590,32 @@ test_memoria_pre_2() {
 
 
 # ── PRUEBA OFICIAL: MEMORIA_PRE_3 ────────────────────────────
-# Descripción: prueba compleja de memoria
-#   4 MEM_ALLOCs de 32 bytes (seg 0,1,2,3)
-#   MOV_OUT AX en 4 direcciones (DI=0, 128, 256, 384)
-#   MEM_FREE de seg 0 y 2
-#   SLEEP 5000ms
-#   MEM_ALLOC de 128 bytes (seg 4) → este es el segmento "grande" que rellena huecos
-#   MOV_OUT AX en DI=512
-#   MOV_IN BX desde SI=128, MOV_IN CX desde SI=384, MOV_IN DX desde SI=512
-#   EXIT
-#
-# Requiere: KM + MS (>=256 bytes) + KS + CPU + IO
+# Descripción: prueba simple de memoria (6 instrucciones)
+#   SET EAX 0, SET DI 16, MEM_ALLOC 0 16, MOV_OUT EAX, SET EBX 0, EXIT
+# Requiere: KM + MS + KS + CPU (sin IO)
 # Config: SEGMENT_MAX_SIZE=128, SCRIPTS_BASEPATH correcto, IP MS=127.0.0.1
-#
-# ⚠ SEG_FAULT CONOCIDO (documentado en RESULTADOS.md):
-#   El proceso finaliza inmediatamente por SEG_FAULT.
-#   Causa: después de MEM_ALLOC 4 128, la tabla de segmentos en CPU tiene los
-#   segmentos 1,3,4 activos (0 y 2 fueron liberados). La dirección DI=512
-#   con SEGMENT_MAX_SIZE=128 mapea al segmento 4 (512/128=4), desplazamiento=0.
-#   El segmento 4 recién fue creado y tiene base asignada por KM, pero la CPU
-#   usa su propia copia de la tabla (que obtuvo vía PEDIR_CONTEXTO al arrancar).
-#   Si GUARDAR_CONTEXTO y PEDIR_CONTEXTO no actualizan la tabla de segmentos
-#   después de cada MEM_ALLOC/MEM_FREE, la CPU opera con una tabla vieja y
-#   traducir_direccion() falla para las nuevas direcciones.
-#
-#   Solución: PEDIR_CONTEXTO debe incluir la tabla de segmentos actualizada,
-#   y GUARDAR_CONTEXTO/MEM_ALLOC en KM deben actualizarla correctamente.
+# Nota: la más simple de memoria — si MOV_OUT funciona sin SEG_FAULT, la traducción
+#       de direcciones entre CPU y KM está bien sincronizada.
 test_memoria_pre_3() {
-    titulo "MEMORIA_PRE_3 — Prueba compleja (SEG_FAULT conocido)"
+    titulo "MEMORIA_PRE_3 — alloc + MOV_OUT simple (6 instrucciones)"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ms
     sleep 1
 
     iniciar_ks "$PRUEBAS/MEMORIA_PRE_3.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    iniciar_io "STDIN_STDOUT"
-    sleep 20
+    # ~6 fetches, sin IO
+    sleep $(( 6 * INSTRUCTION_DELAY / 1000 + 15 ))
 
     if grep -q "SEG_FAULT\|SEGFAULT" /tmp/test_ks.log /tmp/test_cpu.log 2>/dev/null; then
-        fail "MEMORIA_PRE_3 — SEG_FAULT detectado (tabla de segmentos no sincronizada, ver comentario)"
+        fail "MEMORIA_PRE_3 — SEG_FAULT (SEGMENT_MAX_SIZE inconsistente entre KM y CPU)"
     elif grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
-        ok "MEMORIA_PRE_3 — proceso terminó sin SEG_FAULT"
+        ok "MEMORIA_PRE_3 — alloc + MOV_OUT completados sin SEG_FAULT"
     else
         fail "MEMORIA_PRE_3 — proceso no terminó"
     fi
@@ -690,18 +646,19 @@ test_herencia_prioridades() {
     titulo "HERENCIA DE PRIORIDADES — Mutex entre proceso baja y alta prioridad"
 
     iniciar_km
-    if ! esperar_puerto 8000 12; then fail "KM no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KM" 12; then fail "KM no levantó"; limpiar; return; fi
 
     iniciar_ks "$PRUEBAS/HERENCIA_ORQ.prc"
-    if ! esperar_puerto 7000 12; then fail "KS no levantó"; limpiar; return; fi
+    if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
     iniciar_io "STDIN_STDOUT"
-    sleep 20
+    # ORQ(3) + HERENCIA_A(4) + HERENCIA_B(3) = 10 fetches + SLEEP 3000ms + SLEEP 1000ms
+    sleep $(( 10 * INSTRUCTION_DELAY / 1000 + 12 ))
 
     local cambios fin_count
-    cambios=$(grep -c "Cambio de prioridad" /tmp/test_ks.log 2>/dev/null || echo 0)
-    fin_count=$(grep -c "finalizó su ejecución" /tmp/test_ks.log 2>/dev/null || echo 0)
+    cambios=$(grep "Cambio de prioridad" /tmp/test_ks.log 2>/dev/null | wc -l)
+    fin_count=$(grep "finalizó su ejecución" /tmp/test_ks.log 2>/dev/null | wc -l)
 
     if [ "$cambios" -ge 2 ] && [ "$fin_count" -ge 3 ]; then
         ok "Herencia de prioridades — $cambios cambios detectados, $fin_count/3 procesos terminaron"

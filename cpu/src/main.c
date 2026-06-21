@@ -241,6 +241,10 @@ void ciclo_cpu(void) {
         bool guardar_al_salir = true;
         while (seguir_ejecutando) {
         char* instruccion = fetch(pid, contexto.pc);
+        if (instruccion == NULL) {
+            log_error(logger, "## PID: %d - Kernel Memory desconectado, abortando ejecucion", pid);
+            exit(EXIT_FAILURE);
+        }
 
         // decode
         char** partes = string_split(instruccion, " ");
@@ -517,7 +521,10 @@ char* fetch(int pid, uint32_t program_counter) {
 
     log_info(logger, "## PID: %d - FETCH - Program Counter: %d", pid, program_counter);
 
-    recibir_operacion(socket_kmemory);
+    if (recibir_operacion(socket_kmemory) == -1) {
+        log_error(logger, "Kernel Memory se desconectó durante FETCH");
+        return NULL;
+    }
     int size;
     char* instruccion = recibir_buffer(&size, socket_kmemory);
     return instruccion;

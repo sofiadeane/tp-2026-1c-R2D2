@@ -293,6 +293,9 @@ void* hilo_escucha_memoria(void* arg) {
             case CORRUPCION_MEMORIA:
                 bsod();
                 break;
+            case NUEVA_MEMORIA_DISPONIBLE:
+                log_info(logger, "## Kernel Memory notifica: nueva memoria disponible");
+                break;
             case SEGMENTO_CREADO:
             case SEGMENTO_ELIMINADO:
                 recv(socket_kernel_memory, &resultado_pedido_km, sizeof(int), MSG_WAITALL);
