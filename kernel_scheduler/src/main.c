@@ -992,6 +992,22 @@ void devolver_proceso_a_cpu(int socket_cpu, uint32_t pid) {
     enviar_pcb_a_cpu(cpu, pcb);
 }
 
+// Marca como libre la CPU que mandó una syscall de IO (SLEEP/STDIN/STDOUT):
+// el proceso se va a BLOCK, pero la CPU física queda disponible para otro proceso.
+void liberar_cpu_por_socket(int socket_cpu) {
+    pthread_mutex_lock(&mutex_cpus);
+    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu* cpu = list_get(cpus_conectadas, i);
+        if (cpu->socket == socket_cpu) {
+            cpu->libre = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&mutex_cpus);
+
+    sem_post(&sem_cpus_libres);
+}
+
 void manejar_op_cpu(int socket, int op_code) {
     if (op_code == MUTEX_LOCK || op_code == MUTEX_UNLOCK) {
         // la CPU manda: PID (uint32_t) + nombre del mutex (string)
@@ -1034,6 +1050,7 @@ void manejar_op_cpu(int socket, int op_code) {
             // pasa el proceso a BLOCK y lo encola en el módulo IO llamado "SLEEP"
             t_pcb* pcb_sleep = buscar_pcb_por_pid(pid);
             bloqueado_por_irse_a_io(pcb_sleep, "SLEEP", pedido);
+            liberar_cpu_por_socket(socket);
             log_info(logger, "## (%d) - SLEEP %d ms: proceso bloqueado", pid, tiempo_ms);
 
         } else if (strcmp(syscall, "STDOUT") == 0) {
@@ -1048,6 +1065,7 @@ void manejar_op_cpu(int socket, int op_code) {
             pedido->param_str = NULL; // pendiente: leer de KM en dir_logica
             t_pcb* pcb_stdout = buscar_pcb_por_pid(pid);
             bloqueado_por_irse_a_io(pcb_stdout, "STDOUT", pedido);
+            liberar_cpu_por_socket(socket);
             log_info(logger, "## (%d) - STDOUT dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
 
         } else if (strcmp(syscall, "STDIN") == 0) {
@@ -1061,6 +1079,7 @@ void manejar_op_cpu(int socket, int op_code) {
             pedido->param_str = NULL;
             t_pcb* pcb_stdin = buscar_pcb_por_pid(pid);
             bloqueado_por_irse_a_io(pcb_stdin, "STDIN", pedido);
+            liberar_cpu_por_socket(socket);
             log_info(logger, "## (%d) - STDIN dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
 
         } else if (strcmp(syscall, "MEM_ALLOC") == 0) {
