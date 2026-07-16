@@ -7,7 +7,7 @@
 #include <commons/collections/dictionary.h>
 #include <time.h> 
 
-// para levantar el modulo haces make y despues le pasas "./bin/kernel_scheduler ./src/scheduler.config /home/utnso/plug-n-pray-pruebas/proceso_cero.txt"
+// para levantar el modulo haces make y despues le pasas "./bin/kernel_scheduler ./scheduler.config /home/utnso/plug-n-pray-pruebas/proceso_cero.txt"
 
 extern t_list* cpus_conectadas;
 extern pthread_mutex_t mutex_cpus;
