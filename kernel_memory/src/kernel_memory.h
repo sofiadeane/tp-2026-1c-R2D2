@@ -5,6 +5,7 @@
 #include <utils/utils.h>
 #include <pthread.h>
 #include <commons/string.h>
+#include <errno.h>
 
 // Proceso gestionado por el Kernel Memory
 // Segmento suspendido en SWAP: no viaja a la CPU, es uso exclusivo de Kernel Memory.

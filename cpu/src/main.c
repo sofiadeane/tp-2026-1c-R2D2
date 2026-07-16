@@ -615,6 +615,7 @@ int main(int argc, char* argv[]) {
 
    // KM manda la lista de MSes justo después del handshake
    conectar_memory_sticks(mi_credencial);
+   log_info(logger, "KM manda lista de Mses");
 
     // conexion canal de interrupciones (KS)
    socket_interrupt = crear_conexion(ip_kscheduler, puerto_kinterrupt);

@@ -241,38 +241,19 @@ void agregar_a_ready(t_pcb* pcb) {
             }
         }
     }
-
-    sem_post(&sem_procesos_en_ready_global);
-    sem_post(&sem_procesos_en_ready[prioridad]);
 }
 
 t_pcb* seleccionar_proceso_cmn() {
+    // Recorre las colas de mayor a menor prioridad y despacha el primero que encuentre.
+    // El quantum de RR lo maneja controlador_quantum externamente con una interrupcion;
+    // esta funcion solo decide QUIEN ejecuta, no CUANTO tiempo.
     for (int i = 0; i < num_colas; i++) {
         pthread_mutex_lock(&mutexes_ready[i]);
         if (!queue_is_empty(colas_ready[i])) {
-             t_pcb* pcb = NULL;
-            if (strcmp(queues_algorithms[i], "RR") == 0) {
-                // rr
-                pcb = queue_pop(colas_ready[i]);
-                if (pcb->quantum_restante <= 0) {
-                    pcb->quantum_restante = rr_quantum;
-                }
-                pcb->quantum_restante--;
-                if (pcb->quantum_restante > 0) {
-                    queue_push(colas_ready[i], pcb);
-                    pthread_mutex_unlock(&mutexes_ready[i]);
-                    continue;
-                }
-                pcb->quantum_restante = rr_quantum;
-            } else {
-                // FIFO
-                pcb = queue_pop(colas_ready[i]);
-            }
-            
+            t_pcb* pcb = queue_pop(colas_ready[i]);
             pthread_mutex_unlock(&mutexes_ready[i]);
             return pcb;
         }
-        
         pthread_mutex_unlock(&mutexes_ready[i]);
     }
     return NULL;
@@ -560,6 +541,16 @@ void desalojo_por_compactacion(t_pcb* pcb) {
 }
 
 void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
+    // Caso de carrera: SYSCALL de IO (ej: SLEEP) y quantum interrupt llegan casi
+    // simultaneamente en el mismo socket. La SYSCALL se procesa primero: el proceso
+    // pasa a BLOCK y la CPU es liberada por liberar_cpu_por_socket(). Si despues
+    // llega la INTERRUPCION, el proceso ya esta manejado — ignoramos la interrupcion
+    // para no re-despachar un proceso que deberia estar durmiendo.
+    if (motivo == INTERRUPCION && pcb_actualizado->estado == BLOCK) {
+        log_info(logger, "## (%d) - Interrupcion de quantum ignorada: proceso ya en BLOCK", pcb_actualizado->pid);
+        return;
+    }
+
     pthread_mutex_lock(&mutex_cpus);
     for(int i = 0; i < list_size(cpus_conectadas); i++) {
         t_cpu* cpu = list_get(cpus_conectadas, i);
@@ -588,12 +579,34 @@ void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
             
         case SEG_FAULT:
             log_info(logger, "## (%d) - Fin de proceso por SEG_FAULT", pcb_actualizado->pid);
+            // Notificar a KM para que libere todos los segmentos del proceso
+            {
+                t_paquete* p = crear_paquete();
+                p->codigo_operacion = FIN_PROCESO;
+                agregar_a_paquete(p, &pcb_actualizado->pid, sizeof(uint32_t));
+                enviar_paquete(p, socket_kernel_memory);
+                eliminar_paquete(p);
+            }
+            pthread_mutex_lock(&mutex_lista_todos_pcb);
+            list_remove_element(lista_todos_pcb, pcb_actualizado);
+            pthread_mutex_unlock(&mutex_lista_todos_pcb);
             sem_post(&sem_grado_multiprogramacion);
             free(pcb_actualizado);
             break;
 
         case FIN_PROCESO:
             log_info(logger, "## (%d) - Fin de proceso", pcb_actualizado->pid);
+            // Notificar a KM para que libere todos los segmentos del proceso
+            {
+                t_paquete* p = crear_paquete();
+                p->codigo_operacion = FIN_PROCESO;
+                agregar_a_paquete(p, &pcb_actualizado->pid, sizeof(uint32_t));
+                enviar_paquete(p, socket_kernel_memory);
+                eliminar_paquete(p);
+            }
+            pthread_mutex_lock(&mutex_lista_todos_pcb);
+            list_remove_element(lista_todos_pcb, pcb_actualizado);
+            pthread_mutex_unlock(&mutex_lista_todos_pcb);
             sem_post(&sem_grado_multiprogramacion);
             free(pcb_actualizado);
             break;
@@ -1164,15 +1177,6 @@ void manejar_op_cpu(int socket, int op_code) {
             log_warning(logger, "## (%d) Syscall desconocida: %s", pid, syscall);
         }
 
-        // Confirmar a CPU que la syscall fue recibida
-        t_paquete* respuesta = crear_paquete();
-        respuesta->codigo_operacion = SYSCALL_OK;
-        int ok = 1;
-        agregar_a_paquete(respuesta, &ok, sizeof(int));
-        enviar_paquete(respuesta, socket);
-        eliminar_paquete(respuesta);
-
-        log_info(logger, "## (%d) - Syscall %s confirmada", pid, syscall);
 
         list_destroy_and_destroy_elements(datos, free);
 

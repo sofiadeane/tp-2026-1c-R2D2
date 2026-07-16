@@ -542,7 +542,36 @@ t_hueco* encontrar_hueco(uint32_t tamano) {
     return hueco_elegido;
 }
 
-int crear_proceso(int pid, char* path) { 
+int crear_proceso(int pid, char* path) {
+    // Resolver el path completo igual que en obtener_instruccion:
+    // si es absoluto lo usamos directo, si es relativo le anteponemos SCRIPTS_BASEPATH
+    char path_completo[512];
+    if (path[0] == '/') {
+        strncpy(path_completo, path, sizeof(path_completo) - 1);
+        path_completo[sizeof(path_completo) - 1] = '\0';
+    } else {
+        snprintf(path_completo, sizeof(path_completo), "%s/%s", ruta_scripts, path);
+    }
+
+    // Validar el archivo de pseudocodigo antes de seguir.
+    // Si el path esta mal, queremos saberlo apenas llega el INICIAR_PROCESO
+    // y no recien cuando la CPU pide la primera instruccion.
+    FILE* f = fopen(path_completo, "r");
+    if (f == NULL) {
+        log_error(logger, "## PID: %d - Archivo de pseudocodigo no encontrado: %s (%s)", pid, path_completo, strerror(errno));
+    } else {
+        // Verificar que el archivo no esta vacio (un archivo vacio indica que algo salio mal)
+        fseek(f, 0, SEEK_END);
+        long tamanio_archivo = ftell(f);
+        fclose(f);
+
+        if (tamanio_archivo == 0) {
+            log_warning(logger, "## PID: %d - Archivo de pseudocodigo vacio: %s", pid, path_completo);
+        } else {
+            log_info(logger, "## PID: %d - Archivo de pseudocodigo OK: %s (%ld bytes)", pid, path_completo, tamanio_archivo);
+        }
+    }
+
     t_proceso_km* nuevo_proceso = malloc(sizeof(t_proceso_km));
     memset(nuevo_proceso, 0, sizeof(t_proceso_km));
     nuevo_proceso->pid = pid;
@@ -551,9 +580,9 @@ int crear_proceso(int pid, char* path) {
     nuevo_proceso->segmentos_suspendidos = list_create();
 
     list_add(lista_procesos, nuevo_proceso);
-    
+
     log_info(logger, "## PID: %d - Proceso Creado", pid);
-    return 0; 
+    return 0;
 }
 
 int crear_segmento(int pid, int id_seg, uint32_t tamano) {
@@ -718,7 +747,7 @@ char* obtener_instruccion(int pid, uint32_t pc) {
 
     FILE* archivo = fopen(path_completo, "r");
     if (archivo == NULL) {
-        log_error(logger, "No se pudo abrir el archivo de pseudocodigo: %s", path_completo);
+        log_error(logger, "No se pudo abrir el archivo de pseudocodigo: %s (%s)", path_completo, strerror(errno));
         return NULL;
     }
 

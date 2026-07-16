@@ -38,6 +38,10 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
+    // KM lee block_size y total_size en el hilo principal antes de confirmar
+    send(socket_kmem, &block_size, sizeof(int), 0);
+    send(socket_kmem, &swap_file_size, sizeof(int), 0);
+
     int confirmacion = 0;
     if (recv(socket_kmem, &confirmacion, sizeof(int), 0) > 0 && confirmacion == 1) {
         log_info(logger, "## Conectado a Kernel Memory");
@@ -46,10 +50,6 @@ int main(int argc, char* argv[]) {
         close(socket_kmem);
         return EXIT_FAILURE;
     }
-
-    // Informar a Kernel Memory el tamaño de bloque y el tamaño total del SWAP
-    send(socket_kmem, &block_size, sizeof(int), 0);
-    send(socket_kmem, &swap_file_size, sizeof(int), 0);
 
     int cod_op;
     while ((cod_op = recibir_operacion(socket_kmem)) != -1) {

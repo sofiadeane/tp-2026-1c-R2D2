@@ -42,11 +42,28 @@ trap 'limpiar; exit' INT TERM EXIT
 
 # ── Funciones de utilidad ────────────────────────────────────
 
-ok()   { echo -e "  ${VERDE}[OK]${RESET}   $1"; TESTS_OK=$((TESTS_OK+1)); }
-fail() { echo -e "  ${ROJO}[FAIL]${RESET} $1"; TESTS_FAIL=$((TESTS_FAIL+1)); }
+ok()   { echo -e "  ${VERDE}[OK]${RESET}   $1"; TESTS_OK=$((TESTS_OK+1)); mostrar_logs; }
+fail() { echo -e "  ${ROJO}[FAIL]${RESET} $1"; TESTS_FAIL=$((TESTS_FAIL+1)); mostrar_logs; }
 skip() { echo -e "  ${AMARILLO}[SKIP]${RESET} $1"; TESTS_SKIP=$((TESTS_SKIP+1)); }
 info() { echo -e "  ${AZUL}[INFO]${RESET} $1"; }
 titulo() { echo -e "\n${AZUL}═══ $1 ═══${RESET}"; }
+
+# Muestra las líneas INFO/WARNING/ERROR de cada log, indentadas con 2 espacios.
+# Se llama automáticamente después de cada ok() y fail().
+mostrar_logs() {
+    local -A archivos=([KM]=/tmp/test_km.log [KS]=/tmp/test_ks.log [CPU]=/tmp/test_cpu.log [MS]=/tmp/test_ms.log [IO]=/tmp/test_io.log [IO2]=/tmp/test_io2.log)
+    local orden=(KM KS CPU MS IO IO2)
+    for modulo in "${orden[@]}"; do
+        local f="${archivos[$modulo]}"
+        [ -f "$f" ] || continue
+        # solo mostrar si el archivo tiene al menos una línea relevante
+        grep -q "\[INFO\]\|\[WARNING\]\|\[ERROR\]" "$f" 2>/dev/null || continue
+        echo -e "  ${AZUL}── $modulo ──${RESET}"
+        grep "\[INFO\]\|\[WARNING\]\|\[ERROR\]" "$f" | while IFS= read -r linea; do
+            echo "    $linea"
+        done
+    done
+}
 
 # Mata todos los procesos del test actual y libera los puertos
 limpiar() {
@@ -55,6 +72,7 @@ limpiar() {
         wait "$pid" 2>/dev/null
     done
     PIDS=()
+    rm -f /tmp/test_io2.log  # log temporal del segundo módulo IO (solo en MEMORIA_PRE_0)
     sleep 0.8  # dar tiempo para que los puertos se liberen
 }
 
@@ -360,12 +378,12 @@ test_plani_pre_0() {
     if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    iniciar_io "STDIN_STDOUT"
-    # PRE_1 (x2) domina: 7 fetches + 2×20s SLEEP. PRE_2 (x2): 152 fetches. PRE_3 (x1): 44 fetches.
-    sleep $(( (7 + 152) * INSTRUCTION_DELAY / 1000 + 55 ))
+    iniciar_io "SLEEP"
+    # Con 1 CPU y CMN: ORQ(6) + PRE_3(44) + PRE_2×2(304) + PRE_1×2(14) = 368 fetches + 40s sleep
+    sleep $(( 368 * INSTRUCTION_DELAY / 1000 + 70 ))
 
     local fin_count
-    fin_count=$(grep "Fin de proceso" /tmp/test_ks.log 2>/dev/null | wc -l)
+    fin_count=$(grep -E "Fin de proceso|finalizó su ejecución" /tmp/test_ks.log 2>/dev/null | wc -l)
     if [ "$fin_count" -ge 5 ]; then
         ok "PLANI_PRE_0 — los 5 procesos terminaron ($fin_count FIN_PROCESO en log de KS)"
     else
@@ -392,11 +410,11 @@ test_plani_pre_1() {
     if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    iniciar_io "STDIN_STDOUT"
+    iniciar_io "SLEEP"
     # 7 fetches de instrucciones + 2×SLEEP 20000ms
     sleep $(( 7 * INSTRUCTION_DELAY / 1000 + 48 ))
 
-    if grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
+    if grep -qE "Fin de proceso|finalizó su ejecución" /tmp/test_ks.log 2>/dev/null; then
         ok "PLANI_PRE_1 — proceso terminó luego de 2 SLEEPs"
     else
         fail "PLANI_PRE_1 — proceso no terminó en el tiempo esperado"
@@ -425,7 +443,7 @@ test_plani_pre_2() {
     # ~152 fetches de instrucciones
     sleep $(( 152 * INSTRUCTION_DELAY / 1000 + 20 ))
 
-    if grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
+    if grep -qE "Fin de proceso|finalizó su ejecución" /tmp/test_ks.log 2>/dev/null; then
         ok "PLANI_PRE_2 — 50 iteraciones completadas, proceso terminó"
     else
         fail "PLANI_PRE_2 — proceso no terminó (fetches en CPU: $(grep 'FETCH' /tmp/test_cpu.log 2>/dev/null | wc -l | tr -d ' ') fetches)"
@@ -451,11 +469,11 @@ test_plani_pre_3() {
     if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    iniciar_io "STDIN_STDOUT"
+    iniciar_io "SLEEP"
     # ~44 fetches + 3×SLEEP 100ms
     sleep $(( 44 * INSTRUCTION_DELAY / 1000 + 20 ))
 
-    if grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
+    if grep -qE "Fin de proceso|finalizó su ejecución" /tmp/test_ks.log 2>/dev/null; then
         ok "PLANI_PRE_3 — proceso terminó y todos los registros fueron procesados"
     else
         fail "PLANI_PRE_3 — proceso no terminó"
@@ -501,14 +519,15 @@ test_memoria_pre_0() {
     if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    # PRE_2 (STDIN/STDOUT, 22 fetches) necesita IO con pipe, pero como orquestador IO es genérico
-    echo "hola1234" | (cd "$ROOT/io" && exec ./bin/io io.config "STDIN_STDOUT") > /tmp/test_io.log 2>&1 &
+    # PRE_1 necesita SLEEP, PRE_2 necesita STDIN/STDOUT: arrancar ambos módulos
+    iniciar_io "SLEEP"
+    echo "hola1234" | (cd "$ROOT/io" && exec ./bin/io io.config "STDIN_STDOUT") > /tmp/test_io2.log 2>&1 &
     PIDS+=($!)
     # PRE_1 es la más lenta: 28 fetches + SLEEP 5000ms
     sleep $(( (28 + 22 + 6) * INSTRUCTION_DELAY / 1000 + 30 ))
 
     local fin_count
-    fin_count=$(grep "Fin de proceso" /tmp/test_ks.log 2>/dev/null | wc -l)
+    fin_count=$(grep -E "Fin de proceso|finalizó su ejecución" /tmp/test_ks.log 2>/dev/null | wc -l)
     if [ "$fin_count" -ge 3 ]; then
         ok "MEMORIA_PRE_0 — los 3 procesos terminaron"
     else
@@ -539,13 +558,13 @@ test_memoria_pre_1() {
     if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    iniciar_io "STDIN_STDOUT"  # necesario para SLEEP
+    iniciar_io "SLEEP"  # necesario para SLEEP
     # ~28 fetches + SLEEP 5000ms
     sleep $(( 28 * INSTRUCTION_DELAY / 1000 + 15 ))
 
     if grep -q "SEG_FAULT\|SEGFAULT" /tmp/test_ks.log /tmp/test_cpu.log 2>/dev/null; then
         fail "MEMORIA_PRE_1 — SEG_FAULT (tabla de segmentos no sincronizada entre KM y CPU)"
-    elif grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
+    elif grep -qE "Fin de proceso|finalizó su ejecución" /tmp/test_ks.log 2>/dev/null; then
         ok "MEMORIA_PRE_1 — proceso terminó sin SEG_FAULT"
     else
         fail "MEMORIA_PRE_1 — proceso no terminó"
@@ -579,7 +598,7 @@ test_memoria_pre_2() {
     # ~22 fetches
     sleep $(( 22 * INSTRUCTION_DELAY / 1000 + 20 ))
 
-    if grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
+    if grep -qE "Fin de proceso|finalizó su ejecución" /tmp/test_ks.log 2>/dev/null; then
         ok "MEMORIA_PRE_2 — proceso terminó (ALLOC + STDIN/STDOUT + FREE exitosos)"
     else
         fail "MEMORIA_PRE_2 — proceso no terminó"
@@ -614,7 +633,7 @@ test_memoria_pre_3() {
 
     if grep -q "SEG_FAULT\|SEGFAULT" /tmp/test_ks.log /tmp/test_cpu.log 2>/dev/null; then
         fail "MEMORIA_PRE_3 — SEG_FAULT (SEGMENT_MAX_SIZE inconsistente entre KM y CPU)"
-    elif grep -q "Fin de proceso" /tmp/test_ks.log 2>/dev/null; then
+    elif grep -qE "Fin de proceso|finalizó su ejecución" /tmp/test_ks.log 2>/dev/null; then
         ok "MEMORIA_PRE_3 — alloc + MOV_OUT completados sin SEG_FAULT"
     else
         fail "MEMORIA_PRE_3 — proceso no terminó"
@@ -652,7 +671,7 @@ test_herencia_prioridades() {
     if ! esperar_puerto "$PUERTO_KS" 12; then fail "KS no levantó"; limpiar; return; fi
 
     iniciar_cpu 1
-    iniciar_io "STDIN_STDOUT"
+    iniciar_io "SLEEP"
     # ORQ(3) + HERENCIA_A(4) + HERENCIA_B(3) = 10 fetches + SLEEP 3000ms + SLEEP 1000ms
     sleep $(( 10 * INSTRUCTION_DELAY / 1000 + 12 ))
 
