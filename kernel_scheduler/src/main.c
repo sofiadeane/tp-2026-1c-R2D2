@@ -50,6 +50,16 @@ pthread_mutex_t mutex_pedido_km;
 sem_t sem_resultado_km;
 int resultado_pedido_km;
 
+// Compactacion: bloquea el dispatch mientras KM compacta
+bool compactando = false;
+pthread_mutex_t mutex_compactando = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t cond_compactacion_lista = PTHREAD_COND_INITIALIZER;
+
+// Socket de la CPU que disparó el MEM_ALLOC que requirió compactacion.
+// Esa CPU ya no está ejecutando instrucciones (está bloqueada esperando
+// la respuesta del SYSCALL), asi que no hay que mandarle interrupcion.
+int socket_cpu_en_mem_alloc = -1;
+
 t_cpu* obtener_proxima_cpu_libre();
 
 void enviar_pcb_a_cpu(t_cpu* cpu, t_pcb* pcb);
@@ -282,6 +292,64 @@ void* hilo_escucha_memoria(void* arg) {
                 recv(socket_kernel_memory, &resultado_pedido_km, sizeof(int), MSG_WAITALL);
                 sem_post(&sem_resultado_km);
                 break;
+            case INICIAR_COMPACTACION: {
+                log_info(logger, "## Inicio de compactación");
+
+                // Pausar el dispatch mientras dure la compactacion
+                pthread_mutex_lock(&mutex_compactando);
+                compactando = true;
+                pthread_mutex_unlock(&mutex_compactando);
+
+                // Marcar como "desalojo por compactacion" a todos los procesos en EXEC
+                // excepto el que está esperando la respuesta del MEM_ALLOC (ya está pausado)
+                pthread_mutex_lock(&mutex_lista_todos_pcb);
+                for (int i = 0; i < list_size(lista_todos_pcb); i++) {
+                    t_pcb* p = list_get(lista_todos_pcb, i);
+                    if (p->estado == EXEC && p->cpu_socket != socket_cpu_en_mem_alloc) {
+                        p->motivo_desalojo = DESALOJO_POR_COMPACTACION;
+                    }
+                }
+                pthread_mutex_unlock(&mutex_lista_todos_pcb);
+
+                // Enviar interrupcion a las CPUs activas (excepto la que hizo MEM_ALLOC)
+                pthread_mutex_lock(&mutex_cpus);
+                for (int i = 0; i < list_size(cpus_conectadas); i++) {
+                    t_cpu* cpu = list_get(cpus_conectadas, i);
+                    if (!cpu->libre && cpu->socket != socket_cpu_en_mem_alloc) {
+                        enviar_interrupcion(cpu->socket_interrupt);
+                    }
+                }
+                pthread_mutex_unlock(&mutex_cpus);
+
+                // Esperar a que todas las CPUs desalojadas devuelvan sus procesos
+                bool all_libre = false;
+                while (!all_libre) {
+                    usleep(5000);
+                    pthread_mutex_lock(&mutex_cpus);
+                    all_libre = true;
+                    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+                        t_cpu* cpu = list_get(cpus_conectadas, i);
+                        if (!cpu->libre && cpu->socket != socket_cpu_en_mem_alloc) {
+                            all_libre = false;
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&mutex_cpus);
+                }
+
+                // Confirmar a KM que las CPUs estan desalojadas
+                int cod = CPUS_DESALOJADAS;
+                send(socket_kernel_memory, &cod, sizeof(int), 0);
+                break;
+            }
+            case FIN_COMPACTACION:
+                log_info(logger, "## Fin de compactación");
+
+                pthread_mutex_lock(&mutex_compactando);
+                compactando = false;
+                pthread_cond_broadcast(&cond_compactacion_lista);
+                pthread_mutex_unlock(&mutex_compactando);
+                break;
             case -1:
                 log_error(logger, "Se perdio la conexion con Kernel Memory.");
                 exit(EXIT_FAILURE);
@@ -315,6 +383,13 @@ void* hilo_planificador_largo_plazo(void* arg) {
 
 void* hilo_planificador_corto_plazo(void* arg) {
     while (1) {
+        // Bloquear dispatch mientras KM compacta
+        pthread_mutex_lock(&mutex_compactando);
+        while (compactando) {
+            pthread_cond_wait(&cond_compactacion_lista, &mutex_compactando);
+        }
+        pthread_mutex_unlock(&mutex_compactando);
+
         sem_wait(&sem_procesos_en_ready_global);
         sem_wait(&sem_cpus_libres);
 
@@ -570,6 +645,10 @@ void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
                 pcb_actualizado->estado = READY;
                 agregar_a_ready(pcb_actualizado);
                 log_info(logger, "## (%d) - Desalojado por prioridad", pcb_actualizado->pid);
+            } else if (pcb_actualizado->motivo_desalojo == DESALOJO_POR_COMPACTACION) {
+                pcb_actualizado->motivo_desalojo = 0;
+                desalojo_por_compactacion(pcb_actualizado);
+                log_info(logger, "## (%d) - Desalojado por compactacion, vuelve al frente de READY", pcb_actualizado->pid);
             } else {
                 pcb_actualizado->estado = READY;
                 agregar_a_ready(pcb_actualizado);
@@ -1131,6 +1210,7 @@ void manejar_op_cpu(int socket, int op_code) {
             uint32_t tam = *(uint32_t*) list_get(datos, 3);
 
             pthread_mutex_lock(&mutex_pedido_km);
+            socket_cpu_en_mem_alloc = socket; // identificar esta CPU durante compactacion
 
             t_paquete* pedido = crear_paquete();
             pedido->codigo_operacion = CREAR_SEGMENTO;
@@ -1143,6 +1223,7 @@ void manejar_op_cpu(int socket, int op_code) {
             sem_wait(&sem_resultado_km);
             int resultado = resultado_pedido_km;
 
+            socket_cpu_en_mem_alloc = -1;
             pthread_mutex_unlock(&mutex_pedido_km);
 
             if (resultado == 0) {
