@@ -1065,6 +1065,7 @@ void manejar_op_cpu(int socket, int op_code) {
             int prioridad = *(int*) list_get(datos, 3);
             log_info(logger, "## (%d) Creando nuevo proceso: %s con prioridad %d", pid, path, prioridad);
             crear_nuevo_proceso(path, prioridad);
+            devolver_proceso_a_cpu(socket, pid);
 
         } else if (strcmp(syscall, "EXIT") == 0) {
             t_pcb* pcb = buscar_pcb_por_pid(pid);
