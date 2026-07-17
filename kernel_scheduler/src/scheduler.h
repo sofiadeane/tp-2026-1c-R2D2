@@ -1,7 +1,6 @@
 #ifndef KERNEL_H
 #define KERNEL_H
 
-
 #include <utils/hello.h>
 #include <utils/utils.h>
 
@@ -21,10 +20,7 @@ typedef struct {
     int quantum_restante;
     int cola_original;
     int motivo_desalojo;
-    // falta agregar cosas
 } t_pcb;
-
-
 
 typedef struct {
     int pid;
@@ -32,6 +28,7 @@ typedef struct {
 } t_quantum_args;
 
 t_cpu* obtener_proxima_cpu_libre();
+
 // Representa un pedido de IO de un proceso
 typedef struct {
     t_pcb* pcb;         // el proceso que quiere hacer IO
@@ -51,26 +48,28 @@ typedef struct {
 } t_io_modulo;
 
 // Representa un mutex del sistema
-// estructura: nombre -> { quien lo tiene, quienes esperan }
 typedef struct {
     char nombre[64];
-    bool libre;                    // true = nadie lo tiene tomado
-    uint32_t pid_owner;            // PID del proceso que lo tomo (0 si libre)
-    t_queue* cola_bloqueados;      // procesos esperando este mutex, en orden de llegada
-    pthread_mutex_t mutex_interno; // para que solo un hilo a la vez modifique este struct
+    bool libre;                    
+    uint32_t pid_owner;            
+    t_queue* cola_bloqueados;      
+    pthread_mutex_t mutex_interno; 
     int prioridad_original_owner;
 } t_mutex_simulado;
 
-// lista de todos los mutex del sistema (se carga desde config al arrancar)
 extern t_list* lista_mutexes;
 extern pthread_mutex_t mutex_lista_mutexes;
-
-// lista de todos los PCBs vivos
-// necesaria para encontrar el PCB por PID cuando llega un MUTEX_LOCK de la CPU
 extern t_list* lista_todos_pcb;
 extern pthread_mutex_t mutex_lista_todos_pcb;
 
-void obtener_config();
+// --- Variables para Mediano Plazo ---
+extern int suspension_timeout;
+extern t_queue* cola_susp_ready;
+extern t_queue* cola_susp_block;
+extern pthread_mutex_t mutex_susp_ready;
+extern pthread_mutex_t mutex_susp_block;
+
+void obtener_config(char* config_path);
 void verificar_conexion(int socket);
 void aceptar_conexiones(int socket_servidor);
 
@@ -78,13 +77,13 @@ t_io_modulo* buscar_modulo_io(char* nombre);
 void registrar_modulo_io(int socket, char* nombre);
 void bloqueado_por_irse_a_io(t_pcb* pcb, char* nombre_io, t_io_pedido* pedido);
 
-// funciones de mutex
+// Funciones de mutex
 t_mutex_simulado* buscar_mutex(const char* nombre);
 t_pcb* buscar_pcb_por_pid(uint32_t pid);
 void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex);
 void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex);
-void manejar_op_cpu(int socket, int op_code); // recibe la op de CPU y llama a lock o unlock
-void escuchar_conexiones();   // loop propio del scheduler, reemplaza aceptar_conexiones de utils
+void manejar_op_cpu(int socket, int op_code); 
+void escuchar_conexiones();   
 
 extern t_queue** colas_ready;
 extern int num_colas;
@@ -105,7 +104,8 @@ void desalojar_por_prioridad(t_pcb* pcb_desalojado);
 void inicializar_colas_ready();
 void finalizar_proceso(t_pcb* pcb, char* motivo);
 
+// --- Firmas de funciones para Mediano Plazo ---
+void* hilo_monitor_suspension(void* arg);
+void intentar_desuspender_procesos();
 
 #endif
-
-

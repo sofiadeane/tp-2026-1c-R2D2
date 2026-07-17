@@ -96,7 +96,7 @@ void inicializar_bloques_swap();
 int obtener_bloque_libre();
 void liberar_bloque_swap(int numero_bloque);
 void suspender_proceso(int pid);
-void desuspender_proceso(int pid);
+int desuspender_proceso(int pid);
 
 // Gestión de Memory Sticks
 t_memory_stick_info* encontrar_memory_stick(uint32_t dir_fisica, uint32_t* dir_local);

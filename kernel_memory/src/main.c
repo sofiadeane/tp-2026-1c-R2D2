@@ -101,9 +101,11 @@ static void manejar_kernel_scheduler(int socket) {
                 int pid;
                 recv(socket, &pid, sizeof(int), MSG_WAITALL);
 
-                desuspender_proceso(pid);
+                int resultado = desuspender_proceso(pid);
 
-                int cod_resp = PROCESO_DESSUSPENDIDO;
+                // Si fue exitoso mandamos PROCESO_DESSUSPENDIDO, sino un codigo de error (-1)
+                int cod_resp = (resultado == 0) ? PROCESO_DESSUSPENDIDO : -1;
+                
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &pid, sizeof(int), 0);
                 break;
@@ -872,7 +874,7 @@ void suspender_proceso(int pid) {
     log_info(logger, "## PID: %d - Proceso suspendido", pid);
 }
 
-void desuspender_proceso(int pid) {
+int desuspender_proceso(int pid) {
     t_proceso_km* proceso = NULL;
     for (int i = 0; i < list_size(lista_procesos); i++) {
         t_proceso_km* p = list_get(lista_procesos, i);
@@ -884,7 +886,7 @@ void desuspender_proceso(int pid) {
 
     if (proceso == NULL) {
         log_error(logger, "No se encontro el proceso %d para des-suspender", pid);
-        return;
+        return -1;
     }
 
     while (!list_is_empty(proceso->segmentos_suspendidos)) {
@@ -894,7 +896,7 @@ void desuspender_proceso(int pid) {
         if (hueco == NULL) {
             log_warning(logger, "No hay espacio para des-suspender el segmento %d del PID %d, se deja suspendido",
                         suspendido->id_segmento, pid);
-            break;
+            return -1;
         }
 
         list_remove(proceso->segmentos_suspendidos, 0);
@@ -936,4 +938,5 @@ void desuspender_proceso(int pid) {
     }
 
     log_info(logger, "## PID: %d - Proceso des-suspendido", pid);
+    return 0;
 }
