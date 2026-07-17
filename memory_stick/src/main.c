@@ -16,6 +16,9 @@ pthread_mutex_t mutex_memoria = PTHREAD_MUTEX_INITIALIZER;
 // Socket hacia el Kernel Memory (para recibir operaciones de lectura/escritura)
 int socket_kernel_memory;
 
+// Demora simulada (ms) de cada acceso a memoria (MEMORY_DELAY)
+int memory_delay;
+
 int main(void) {
     saludar("memory_stick");
 
@@ -90,6 +93,7 @@ void obtener_config() {
     }
     puerto_escucha = config_get_string_value(config, "PUERTO_ESCUCHA");
     log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
+    memory_delay = config_get_int_value(config, "MEMORY_DELAY");
 }
 
 t_log* iniciar_logger(void) {
@@ -122,6 +126,8 @@ static void atender_operaciones_memoria(int socket) {
             recv(socket, &dir, sizeof(uint32_t), MSG_WAITALL);
             recv(socket, &tam, sizeof(uint32_t), MSG_WAITALL);
 
+            usleep(memory_delay * 1000);
+
             // Enviar los bytes pedidos directamente desde el buffer
             pthread_mutex_lock(&mutex_memoria);
             send(socket, &memoria[dir], tam, 0);
@@ -133,6 +139,8 @@ static void atender_operaciones_memoria(int socket) {
             // Recibir dirección física y cantidad de bytes a escribir
             recv(socket, &dir, sizeof(uint32_t), MSG_WAITALL);
             recv(socket, &tam, sizeof(uint32_t), MSG_WAITALL);
+
+            usleep(memory_delay * 1000);
 
             // Escribir los bytes recibidos en el buffer
             pthread_mutex_lock(&mutex_memoria);

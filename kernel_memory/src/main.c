@@ -78,7 +78,7 @@ void obtener_config() {
 // Atiende las operaciones que el Kernel Scheduler envía a KM.
 static void manejar_kernel_scheduler(int socket) {
     socket_scheduler = socket;
-    log_info(logger, "## Kernel Scheduler conectado");
+    log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", socket);
 
     int cod_op;
     while ((cod_op = recibir_operacion(socket)) != -1) {
@@ -289,7 +289,9 @@ static void* hilo_cliente(void* arg) {
         case MEMSTICK:
             // manejar_memory_stick envía su propio OK tras registrarse
             manejar_memory_stick(args->socket, args->tamanio);
-            break;
+            // no cerramos el socket: leer_de_memoria/escribir_en_memoria lo siguen usando
+            free(args);
+            return NULL;
         case KS: {
             int ok = 1;
             send(args->socket, &ok, sizeof(int), 0);
@@ -361,6 +363,28 @@ t_memory_stick_info* encontrar_memory_stick(uint32_t dir_fisica, uint32_t* dir_l
     return NULL;
 }
 
+// Se llama cuando un recv/send contra un Memory Stick falla (desconexión).
+// Lo saca de la lista y avisa BSOD al scheduler.
+void reportar_corrupcion_memoria(t_memory_stick_info* memStick) {
+    log_error(logger, "## Memory Stick (dir. inicio %d) desconectado: CORRUPCION DE MEMORIA",
+              memStick->dir_inicio);
+
+    pthread_mutex_lock(&mutex_ms);
+    for (int i = 0; i < list_size(memory_sticks); i++) {
+        if (list_get(memory_sticks, i) == memStick) {
+            list_remove(memory_sticks, i);
+            break;
+        }
+    }
+    memoria_total -= memStick->tamanio;
+    pthread_mutex_unlock(&mutex_ms);
+
+    if (socket_scheduler != -1) {
+        int cod_op = CORRUPCION_MEMORIA;
+        send(socket_scheduler, &cod_op, sizeof(int), 0);
+    }
+}
+
 // Lee (tamanio) bytes desde la dirección física global
 // Si el rango cruza dos memSticks, hace dos pedidos distintos y concatena los resultados.
 void* leer_de_memoria(uint32_t dir_fisica, uint32_t tamanio) {
@@ -386,9 +410,15 @@ void* leer_de_memoria(uint32_t dir_fisica, uint32_t tamanio) {
         send(memStick->socket, &cod_op,    sizeof(int),      0);
         send(memStick->socket, &dir_local, sizeof(uint32_t), 0);
         send(memStick->socket, &a_leer,    sizeof(uint32_t), 0);
-        recv(memStick->socket, resultado + leidos, a_leer, MSG_WAITALL);
+        int recibidos = recv(memStick->socket, resultado + leidos, a_leer, MSG_WAITALL);
 
         pthread_mutex_unlock(&memStick->mutex);
+
+        if (recibidos <= 0) {
+            reportar_corrupcion_memoria(memStick);
+            free(resultado);
+            return NULL;
+        }
 
         leidos += a_leer;
     }
@@ -419,9 +449,14 @@ void escribir_en_memoria(uint32_t dir_fisica, void* bytes, uint32_t tamanio) {
         send(memStick->socket, bytes + escritos, a_escribir,  0);
 
         int ok;
-        recv(memStick->socket, &ok, sizeof(int), MSG_WAITALL);
+        int recibidos = recv(memStick->socket, &ok, sizeof(int), MSG_WAITALL);
 
         pthread_mutex_unlock(&memStick->mutex);
+
+        if (recibidos <= 0) {
+            reportar_corrupcion_memoria(memStick);
+            return;
+        }
 
         escritos += a_escribir;
     }
@@ -472,34 +507,9 @@ static void manejar_memory_stick(int socket, int tamanio) {
         send(socket_scheduler, &cod_op, sizeof(int), 0);
     }
 
-    // Esperar desconexión. 
-    // El memStick no envía datos posta a KM, pero esto deja el hilo bloquedo, con espera activa hasta que pase una de 2 cosas:
-    // Mientras recv vaya devolviendo >0 (llegaron bytes, MS sigue conectado), lo dejo bloqueado y me mantengo en el loop
-    // Solo salgo cuando devuelva 0 (se apago el socket del ms) o -1 (error). Ambos casos representan corrupcion en memoria
-    int varDescartable;
-    while (recv(socket, &varDescartable, sizeof(int), MSG_WAITALL) > 0) {}
-
-    // Si llegamos acá, el Memory Stick se cayó → corrupción de memoria
-    log_error(logger, "## Memory Stick (dir. inicio %d) desconectado: CORRUPCION DE MEMORIA",
-              memStick->dir_inicio);
-
-    pthread_mutex_lock(&mutex_ms); //lo saco d la lista
-    for (int i = 0; i < list_size(memory_sticks); i++) {
-        if (list_get(memory_sticks, i) == memStick) {
-            list_remove(memory_sticks, i);
-            break;
-        }
-    }
-    memoria_total -= memStick->tamanio;// lo saco de la cant d memoria disponible q tengo
-    pthread_mutex_unlock(&mutex_ms);
-
-    pthread_mutex_destroy(&memStick->mutex); 
-    free(memStick); // y lo aniquilo
-
-    if (socket_scheduler != -1) {
-        int cod_op = CORRUPCION_MEMORIA;
-        send(socket_scheduler, &cod_op, sizeof(int), 0);
-    }
+    // No dejamos un hilo escuchando este socket: leer_de_memoria/escribir_en_memoria
+    // lo van a seguir usando para las lecturas y escrituras reales, y detectan la
+    // desconexión ellas mismas (recv <= 0) llamando a reportar_corrupcion_memoria.
 }
 
 // Loop principal: acepta conexiones de Memory Sticks, CPUs y el Kernel Scheduler.
@@ -714,7 +724,7 @@ int crear_segmento(int pid, int id_seg, uint32_t tamano) {
             free(hueco);
         }
 
-        log_info(logger, "## PID: %d - Segmento %d creado en base %d, tamaño %d", pid, id_seg, nuevo_segmento->base, tamano);
+        log_info(logger, "## PID: %d - Segmento Creado %d - Tamaño: %d", pid, id_seg, tamano);
         return 0;
     } else {
         // Sin hueco contiguo suficiente: verificar si hay espacio total para compactar
@@ -772,7 +782,7 @@ void eliminar_segmento(int pid, int id_seg) {
 
     free(segmento_a_eliminar);
 
-    log_info(logger, "PID: %d - Segmento %d eliminado. Espacio liberado (Base: %d, Tamaño: %d)",
+    log_info(logger, "## PID: %d - Segmento %d eliminado. Espacio liberado (Base: %d, Tamaño: %d)",
              pid, id_seg, nuevo_hueco->base, nuevo_hueco->limite);
 }
 

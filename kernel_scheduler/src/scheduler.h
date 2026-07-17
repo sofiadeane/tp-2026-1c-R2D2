@@ -81,6 +81,7 @@ void bloqueado_por_irse_a_io(t_pcb* pcb, char* nombre_io, t_io_pedido* pedido);
 
 // funciones de mutex
 t_mutex_simulado* buscar_mutex(const char* nombre);
+void crear_mutex_si_no_existe(const char* nombre);
 t_pcb* buscar_pcb_por_pid(uint32_t pid);
 void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex);
 void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex);

@@ -16,6 +16,7 @@ extern uint8_t* memoria;
 extern int tamanio_memoria;
 extern pthread_mutex_t mutex_memoria;
 extern int socket_kernel_memory;
+extern int memory_delay; // ms que demora cada acceso (MEMORY_DELAY)
 
 void obtener_config();
 t_log* iniciar_logger(void);
