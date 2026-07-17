@@ -44,6 +44,13 @@ pthread_mutex_t mutex_pedido_km;
 sem_t sem_resultado_km;
 int resultado_pedido_km;
 
+// Resultado de SUSPENDER_PROCESO/DESSUSPENDER_PROCESO. Comparte mutex_pedido_km con
+// lo de arriba (solo un pedido sincronico a KM en vuelo a la vez), pero necesita su
+// propio semaforo: hilo_escucha_memoria es el unico que lee de socket_kernel_memory,
+// asi que quien pidio la suspension nunca debe hacer recv() directo sobre ese socket.
+sem_t sem_resultado_susp;
+int resultado_susp_cod;
+
 t_list* lista_modulos_io;
 pthread_mutex_t mutex_lista_io;
 char** nombres_mutexes;
@@ -105,6 +112,7 @@ void iniciar_hilo_quantum(t_pcb* pcb, t_cpu* cpu);
 void* controlador_quantum(void* arg);
 void enviar_interrupcion(int socket_cpu);
 void intentar_desuspender_procesos(); // Prototipo
+void* hilo_intentar_desuspender(void* arg); // Prototipo
 
 bool proceso_sigue_en_ejecucion(int pid){
     t_pcb* pcb = buscar_pcb_por_pid(pid);
@@ -158,6 +166,7 @@ void inicializar_colas_ready() {
     pthread_mutex_init(&mutex_quantum, NULL);
     pthread_mutex_init(&mutex_pedido_km, NULL);
     sem_init(&sem_resultado_km, 0, 0);
+    sem_init(&sem_resultado_susp, 0, 0);
 }
 
 void mover_a_cola_correcta(t_pcb* pcb) {
@@ -267,15 +276,32 @@ void* hilo_escucha_memoria(void* arg) {
             case CORRUPCION_MEMORIA:
                 bsod();
                 break;
-            case NUEVA_MEMORIA_DISPONIBLE:
+            case NUEVA_MEMORIA_DISPONIBLE: {
                 log_info(logger, "## Kernel Memory notifica: nueva memoria disponible");
-                intentar_desuspender_procesos(); // <-- NUEVO
+                // intentar_desuspender_procesos() manda un pedido sincronico a KM y espera
+                // la respuesta a traves de este mismo hilo (hilo_escucha_memoria). Si se
+                // llamara inline aca, este hilo quedaria esperando un semaforo que solo el
+                // mismo puede liberar al seguir leyendo el socket -> deadlock. Por eso se
+                // dispara en un hilo aparte, igual que hilo_monitor_suspension.
+                pthread_t hilo_desusp;
+                pthread_create(&hilo_desusp, NULL, hilo_intentar_desuspender, NULL);
+                pthread_detach(hilo_desusp);
                 break;
+            }
             case SEGMENTO_CREADO:
             case SEGMENTO_ELIMINADO:
                 recv(socket_kernel_memory, &resultado_pedido_km, sizeof(int), MSG_WAITALL);
                 sem_post(&sem_resultado_km);
                 break;
+            case PROCESO_SUSPENDIDO:
+            case PROCESO_DESSUSPENDIDO:
+            case DESSUSPENSION_FALLIDA: {
+                int pid_echo;
+                recv(socket_kernel_memory, &pid_echo, sizeof(int), MSG_WAITALL);
+                resultado_susp_cod = cod_op;
+                sem_post(&sem_resultado_susp);
+                break;
+            }
             case INICIAR_COMPACTACION: {
                 log_info(logger, "## Inicio de compactación");
 
@@ -471,6 +497,8 @@ void crear_proceso_inicial(char* path) {
     pcb_inicial->socket_cpu_asignada = -1;
     pcb_inicial->cpu_socket = -1;
     pcb_inicial->tiempo_inicio_exec = 0;
+    pcb_inicial->motivo_desalojo = 0;
+    pcb_inicial->generacion_bloqueo = 0;
 
     log_info(logger, "[PID: %d] Se crea el proceso - Estado: NEW", pcb_inicial->pid);
 
@@ -512,6 +540,7 @@ void crear_nuevo_proceso(char* path, int prioridad) {
     nuevo_pcb->quantum_restante = rr_quantum;
     nuevo_pcb->cola_original = prioridad;
     nuevo_pcb->motivo_desalojo = 0;
+    nuevo_pcb->generacion_bloqueo = 0;
 
     log_info(logger, "[PID: %d] Se crea el proceso - Estado: NEW", nuevo_pid);
 
@@ -579,8 +608,13 @@ void desalojo_por_compactacion(t_pcb* pcb) {
 }
 
 void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
-    if (motivo == INTERRUPCION && pcb_actualizado->estado == BLOCK) {
-        log_info(logger, "[PID: %d] - Interrupcion de quantum ignorada: proceso ya en BLOCK", pcb_actualizado->pid);
+    // Caso de carrera: la interrupcion (por quantum o por desalojo de prioridad) y una
+    // syscall/IO que ya libero a este proceso por su cuenta llegan casi simultaneamente.
+    // Si el proceso ya no esta EXEC (paso a BLOCK, READY, SUSP_* por otro camino), esta
+    // interrupcion es vieja: ignorarla, sino se vuelve a encolar/liberar un PCB que ya
+    // fue manejado (double agregar_a_ready / doble sem_post de la CPU).
+    if (motivo == INTERRUPCION && pcb_actualizado->estado != EXEC) {
+        log_info(logger, "[PID: %d] - Interrupcion ignorada: proceso ya no esta en EXEC (estado actual %d)", pcb_actualizado->pid, pcb_actualizado->estado);
         return;
     }
 
@@ -693,16 +727,28 @@ void escuchar_conexiones() {
 }
 
 // --- Logica de suspension y planificador Mediano Plazo ---
+
+// Argumentos para hilo_monitor_suspension: ademas del pid, viaja la "generacion" de
+// bloqueo vigente al momento de crear el hilo (ver generacion_bloqueo en t_pcb).
+typedef struct {
+    uint32_t pid;
+    int generacion_bloqueo;
+} t_susp_args;
+
 void* hilo_monitor_suspension(void* arg) {
-    uint32_t pid = *(uint32_t*)arg;
-    free(arg);
+    t_susp_args* args = (t_susp_args*)arg;
+    uint32_t pid = args->pid;
+    int generacion_bloqueo = args->generacion_bloqueo;
+    free(args);
 
     usleep(suspension_timeout * 1000);
 
     t_pcb* pcb = buscar_pcb_por_pid(pid);
     if (pcb == NULL) return NULL;
 
-    if (pcb->estado == BLOCK) {
+    // Si el proceso ya se desbloqueo y volvio a bloquear (o dejo de estar bloqueado)
+    // desde que este hilo se creo, este timeout ya no aplica: es de un bloqueo viejo.
+    if (pcb->estado == BLOCK && pcb->generacion_bloqueo == generacion_bloqueo) {
         log_info(logger, "## (%d) Timeout de IO alcanzado. Solicitando suspension a KM.", pcb->pid);
         
         pthread_mutex_lock(&mutex_pedido_km);
@@ -711,10 +757,9 @@ void* hilo_monitor_suspension(void* arg) {
         agregar_a_paquete(pedido, &(pcb->pid), sizeof(uint32_t));
         enviar_paquete(pedido, socket_kernel_memory);
         eliminar_paquete(pedido);
-        
-        int resp_cod, resp_pid;
-        recv(socket_kernel_memory, &resp_cod, sizeof(int), MSG_WAITALL);
-        recv(socket_kernel_memory, &resp_pid, sizeof(int), MSG_WAITALL);
+
+        sem_wait(&sem_resultado_susp);
+        int resp_cod = resultado_susp_cod;
         pthread_mutex_unlock(&mutex_pedido_km);
 
         if (resp_cod == PROCESO_SUSPENDIDO) {
@@ -727,6 +772,12 @@ void* hilo_monitor_suspension(void* arg) {
             log_info(logger, "## (%d) Pasa del estado BLOCK al estado SUSP_BLOCK", pcb->pid);
         }
     }
+    return NULL;
+}
+
+void* hilo_intentar_desuspender(void* arg) {
+    (void)arg;
+    intentar_desuspender_procesos();
     return NULL;
 }
 
@@ -763,9 +814,8 @@ void intentar_desuspender_procesos() {
     enviar_paquete(pedido, socket_kernel_memory);
     eliminar_paquete(pedido);
 
-    int resp_cod, resp_pid;
-    recv(socket_kernel_memory, &resp_cod, sizeof(int), MSG_WAITALL);
-    recv(socket_kernel_memory, &resp_pid, sizeof(int), MSG_WAITALL);
+    sem_wait(&sem_resultado_susp);
+    int resp_cod = resultado_susp_cod;
     pthread_mutex_unlock(&mutex_pedido_km);
 
     if (resp_cod == PROCESO_DESSUSPENDIDO) {
@@ -804,6 +854,11 @@ int main(int argc, char* argv[]){
     log_info(logger, "Path del proceso inicial seteado en: %s", path_proceso_inicial);
 
     socket_servidor = iniciar_servidor(puerto_escucha);
+    if (socket_servidor < 0) {
+        log_error(logger, "No se pudo iniciar el servidor en puerto %s", puerto_escucha);
+        return EXIT_FAILURE;
+    }
+
     socket_kernel_memory = crear_conexion(ip_kernel_memory, puerto_kernel_memory);
     verificar_conexion(socket_kernel_memory);
     log_info(logger, "## Conectado a Kernel Memory");
@@ -1067,6 +1122,7 @@ void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
             return;
         }
         pcb->estado = BLOCK;
+        pcb->generacion_bloqueo++; // no es un bloqueo de IO: invalida cualquier monitor de suspension viejo
         queue_push(m->cola_bloqueados, pcb);
         pthread_mutex_unlock(&m->mutex_interno);
         log_info(logger, "[PID: %d] MUTEX_LOCK '%s': ocupado por (%d), proceso pasa a BLOCK",
@@ -1403,14 +1459,17 @@ void finalizar_proceso(t_pcb* pcb, char* motivo) {
 
 void bloqueado_por_irse_a_io(t_pcb* pcb, char* nombre_io, t_io_pedido* pedido) {
     pcb->estado = BLOCK;
+    pcb->generacion_bloqueo++;
     pedido->pcb = pcb;
     log_info(logger, "[PID: %d] Pasa del estado EXEC al estado BLOCK", pcb->pid);
 
-    // <-- NUEVO: Lanzar el hilo que controla el timeout de suspension
-    uint32_t* arg_pid = malloc(sizeof(uint32_t));
-    *arg_pid = pcb->pid;
+    // Lanzar el hilo que controla el timeout de suspension, atado a esta generacion
+    // de bloqueo puntual (ver comentario en hilo_monitor_suspension).
+    t_susp_args* args = malloc(sizeof(t_susp_args));
+    args->pid = pcb->pid;
+    args->generacion_bloqueo = pcb->generacion_bloqueo;
     pthread_t monitor_thread;
-    pthread_create(&monitor_thread, NULL, hilo_monitor_suspension, arg_pid);
+    pthread_create(&monitor_thread, NULL, hilo_monitor_suspension, args);
     pthread_detach(monitor_thread);
 
     t_io_modulo* mod = buscar_modulo_io(nombre_io);

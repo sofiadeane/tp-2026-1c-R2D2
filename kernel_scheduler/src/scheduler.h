@@ -21,6 +21,9 @@ typedef struct {
     int quantum_restante;
     int cola_original;
     int motivo_desalojo;
+    int generacion_bloqueo; // se incrementa cada vez que el proceso entra a BLOCK; permite
+                             // detectar si un hilo_monitor_suspension viejo (de un bloqueo
+                             // anterior ya resuelto) esta actuando sobre un bloqueo distinto
 } t_pcb;
 
 typedef struct {
