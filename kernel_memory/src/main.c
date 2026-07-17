@@ -19,6 +19,11 @@ pthread_mutex_t mutex_ms = PTHREAD_MUTEX_INITIALIZER;
 
 // Socket del Kernel Scheduler (para enviarle notificaciones sobre la memoria)
 int socket_scheduler = -1;
+// Protege TODOS los sends sobre socket_scheduler: ademas del hilo de
+// manejar_kernel_scheduler, los hilos de memory stick (manejar_memory_stick,
+// reportar_corrupcion_memoria) tambien le mandan mensajes a KS sobre este mismo
+// socket, y sin este mutex sus send() pueden intercalarse y corromper el stream.
+pthread_mutex_t mutex_socket_scheduler = PTHREAD_MUTEX_INITIALIZER;
 
 // Socket del modulo SWAP y sus parametros (informados al conectarse)
 int socket_swap = -1;
@@ -99,8 +104,10 @@ static void manejar_kernel_scheduler(int socket) {
                 suspender_proceso((int)pid);
 
                 int cod_resp = PROCESO_SUSPENDIDO;
+                pthread_mutex_lock(&mutex_socket_scheduler);
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &pid, sizeof(int), 0);
+                pthread_mutex_unlock(&mutex_socket_scheduler);
                 break;
             }
             case DESSUSPENDER_PROCESO: {
@@ -110,6 +117,7 @@ static void manejar_kernel_scheduler(int socket) {
 
                 int resultado = desuspender_proceso((int)pid);
 
+                pthread_mutex_lock(&mutex_socket_scheduler);
                 if (resultado == -2) {
                     // Hay espacio pero fragmentado: mismo protocolo de compactacion que CREAR_SEGMENTO
                     log_info(logger, "## Inicio de compactación");
@@ -137,6 +145,7 @@ static void manejar_kernel_scheduler(int socket) {
 
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &pid, sizeof(int), 0);
+                pthread_mutex_unlock(&mutex_socket_scheduler);
                 break;
             }
             case CREAR_SEGMENTO: {
@@ -148,6 +157,7 @@ static void manejar_kernel_scheduler(int socket) {
 
                 int resultado = crear_segmento((int)pid, id_seg, tam);
 
+                pthread_mutex_lock(&mutex_socket_scheduler);
                 if (resultado == -2) {
                     // Hay espacio pero fragmentado: iniciar protocolo de compactacion
                     log_info(logger, "## Inicio de compactación");
@@ -175,6 +185,7 @@ static void manejar_kernel_scheduler(int socket) {
                 int cod_resp = SEGMENTO_CREADO;
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &resultado, sizeof(int), 0);
+                pthread_mutex_unlock(&mutex_socket_scheduler);
                 break;
             }
             case ELIMINAR_SEGMENTO: {
@@ -187,8 +198,10 @@ static void manejar_kernel_scheduler(int socket) {
 
                 int cod_resp = SEGMENTO_ELIMINADO;
                 int resultado = 0;
+                pthread_mutex_lock(&mutex_socket_scheduler);
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &resultado, sizeof(int), 0);
+                pthread_mutex_unlock(&mutex_socket_scheduler);
                 break;
             }
             case FIN_PROCESO: {
@@ -407,7 +420,9 @@ void reportar_corrupcion_memoria(t_memory_stick_info* memStick) {
 
     if (socket_scheduler != -1) {
         int cod_op = CORRUPCION_MEMORIA;
+        pthread_mutex_lock(&mutex_socket_scheduler);
         send(socket_scheduler, &cod_op, sizeof(int), 0);
+        pthread_mutex_unlock(&mutex_socket_scheduler);
     }
 }
 
@@ -530,7 +545,9 @@ static void manejar_memory_stick(int socket, int tamanio) {
     // Notificar al scheduler: "ojo q hay más memoria disponible
     if (socket_scheduler != -1) {
         int cod_op = NUEVA_MEMORIA_DISPONIBLE;
+        pthread_mutex_lock(&mutex_socket_scheduler);
         send(socket_scheduler, &cod_op, sizeof(int), 0);
+        pthread_mutex_unlock(&mutex_socket_scheduler);
     }
 
     // No dejamos un hilo escuchando este socket: leer_de_memoria/escribir_en_memoria

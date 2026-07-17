@@ -514,7 +514,9 @@ void crear_proceso_inicial(char* path) {
     paquete->codigo_operacion = INICIAR_PROCESO;
     agregar_a_paquete(paquete, &(pcb_inicial->pid), sizeof(uint32_t));
     agregar_a_paquete(paquete, path, strlen(path) + 1);
+    pthread_mutex_lock(&mutex_pedido_km);
     enviar_paquete(paquete, socket_kernel_memory);
+    pthread_mutex_unlock(&mutex_pedido_km);
     eliminar_paquete(paquete);
 
     sem_post(&sem_procesos_en_new);
@@ -556,7 +558,9 @@ void crear_nuevo_proceso(char* path, int prioridad) {
     paquete->codigo_operacion = INICIAR_PROCESO;
     agregar_a_paquete(paquete, &(nuevo_pcb->pid), sizeof(uint32_t));
     agregar_a_paquete(paquete, path, strlen(path) + 1);
+    pthread_mutex_lock(&mutex_pedido_km);
     enviar_paquete(paquete, socket_kernel_memory);
+    pthread_mutex_unlock(&mutex_pedido_km);
     eliminar_paquete(paquete);
 
     sem_post(&sem_procesos_en_new);
@@ -1444,7 +1448,9 @@ void finalizar_proceso(t_pcb* pcb, char* motivo) {
     t_paquete* paquete = crear_paquete();
     paquete->codigo_operacion = FIN_PROCESO;
     agregar_a_paquete(paquete, &(pcb->pid), sizeof(uint32_t));
+    pthread_mutex_lock(&mutex_pedido_km);
     enviar_paquete(paquete, socket_kernel_memory);
+    pthread_mutex_unlock(&mutex_pedido_km);
     eliminar_paquete(paquete);
 
     pthread_mutex_lock(&mutex_lista_todos_pcb);
