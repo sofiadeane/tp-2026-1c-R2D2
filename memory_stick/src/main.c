@@ -19,16 +19,21 @@ int socket_kernel_memory;
 // Demora simulada (ms) de cada acceso a memoria (MEMORY_DELAY)
 int memory_delay;
 
-int main(void) {
+int main(int argc, char* argv[]) {
     saludar("memory_stick");
 
-    obtener_config();
+    if (argc < 3) {
+        printf("Uso: %s [Archivo Config] [Tamanio]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    obtener_config(argv[1]);
 
     logger = iniciar_logger();
     log_info(logger, "Logger Memory Sticks creado");
 
-    // Reservar el buffer de datos en RAM
-    tamanio_memoria = config_get_int_value(config, "TAMANIO");
+    // Reservar el buffer de datos en RAM (tamanio recibido por argumento, no por config)
+    tamanio_memoria = atoi(argv[2]);
     memoria = malloc(tamanio_memoria);
     memset(memoria, 0, tamanio_memoria);
 
@@ -85,8 +90,8 @@ int main(void) {
     return EXIT_SUCCESS;
 }
 
-void obtener_config() {
-    config = config_create("memory_stick.config");
+void obtener_config(char* config_path) {
+    config = config_create(config_path);
     if (!config) {
         printf("Error al cargar la configuracion\n");
         exit(EXIT_FAILURE);
@@ -133,7 +138,7 @@ static void atender_operaciones_memoria(int socket) {
             send(socket, &memoria[dir], tam, 0);
             pthread_mutex_unlock(&mutex_memoria);
 
-            log_info(logger, "## Lectura de %d bytes (dir. %d)", tam, dir);
+            log_info(logger, "## Lectura de %d bytes", tam);
 
         } else if (cod_op == ESCRIBIR_MEMORIA) {
             // Recibir dirección física y cantidad de bytes a escribir
@@ -150,7 +155,7 @@ static void atender_operaciones_memoria(int socket) {
             int ok = 1;
             send(socket, &ok, sizeof(int), 0);
 
-            log_info(logger, "## Escritura de %d bytes (dir. %d)", tam, dir);
+            log_info(logger, "## Escritura de %d bytes", tam);
 
         } else {
             log_warning(logger, "Operacion desconocida recibida: %d", cod_op);
@@ -164,8 +169,10 @@ static void atender_operaciones_memoria(int socket) {
 void* manejar_operaciones_km(void* arg) {
     (void)arg;
     atender_operaciones_memoria(socket_kernel_memory);
-    log_warning(logger, "Kernel Memory se desconecto.");
-    return NULL;
+    // Sin Kernel Memory no hay quien administre este Memory Stick: no tiene
+    // sentido seguir corriendo (ni aceptando CPUs nuevas) con la conexion caida.
+    log_error(logger, "Kernel Memory se desconecto. Finalizando Memory Stick.");
+    exit(EXIT_FAILURE);
 }
 
 // -------- Servidor de CPUs --------
@@ -177,7 +184,7 @@ static void* hilo_cpu(void* arg) {
 
     int ok = 1;
     send(cliente->socket, &ok, sizeof(int), 0);
-    log_info(logger, "## CPU %d conectada", cliente->id);
+    log_info(logger, "## CPU %d Conectada", cliente->id);
 
     atender_operaciones_memoria(cliente->socket);
 

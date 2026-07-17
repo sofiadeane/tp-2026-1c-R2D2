@@ -73,6 +73,7 @@ extern int socket_scheduler;         // socket hacia el Kernel Scheduler (para n
 extern int socket_swap;              // socket hacia el modulo SWAP
 extern int block_size_swap;          // tamano de cada bloque de SWAP
 extern int swap_total_size;          // tamano total del archivo de SWAP
+extern int segment_max_size;         // tamano maximo de cualquier segmento (SEGMENT_MAX_SIZE)
 extern t_list* lista_bloques_swap_libres;
 extern bool bloques_swap_inicializados;
 
@@ -103,5 +104,8 @@ int desuspender_proceso(int pid);
 t_memory_stick_info* encontrar_memory_stick(uint32_t dir_fisica, uint32_t* dir_local);
 void* leer_de_memoria(uint32_t dir_fisica, uint32_t tamanio);
 void escribir_en_memoria(uint32_t dir_fisica, void* bytes, uint32_t tamanio);
+
+// Traduccion de direccion logica de un PID a direccion fisica (para STDIN/STDOUT)
+bool traducir_direccion(int pid, uint32_t dir_logica, uint32_t tamanio, uint32_t* dir_fisica);
 
 #endif

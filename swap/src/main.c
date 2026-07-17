@@ -18,7 +18,13 @@ int fd_swap;
 
 int main(int argc, char* argv[]) {
     saludar("swap");
-    obtener_config();
+
+    if (argc < 2) {
+        printf("Uso: %s [Archivo Config]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    obtener_config(argv[1]);
 
     logger = log_create("swap.log","SWAP", true, log_level);
 
@@ -117,8 +123,8 @@ void inicializar_archivo_swap(){
              swap_file_path, swap_file_size, block_size);
 }
 
-void obtener_config(){
-    config = config_create("swap.config");
+void obtener_config(char* config_path){
+    config = config_create(config_path);
     ip_kernelmem = config_get_string_value(config, "IP_KMEM");
     puerto_kernelmem = config_get_string_value(config, "PUERTO_KMEM");
     log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));

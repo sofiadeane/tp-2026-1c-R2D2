@@ -104,7 +104,7 @@ int main(int argc, char* argv[]) {
         char operacion[32] = {0};
         recv(socket_ksch, operacion, op_len, MSG_WAITALL);
 
-        log_info(logger, "## PID: %d - Inicio de IO (%s)", peticion, operacion);
+        log_info(logger, "## PID: %d - Inicio de IO", peticion);
 
         // Despachar según la operación recibida, no según tipo_io del argv.
         // Así el mismo proceso puede ser reutilizado para múltiples tipos de IO.

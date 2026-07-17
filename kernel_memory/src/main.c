@@ -22,6 +22,7 @@ t_list* lista_huecos;
 char* allocation_strategy;
 char* ruta_scripts;
 int instruction_delay;
+int segment_max_size;
 
 // Lista de Memory Sticks conectados (cada uno representa una franja del espacio físico)
 t_list* memory_sticks;
@@ -87,9 +88,37 @@ void obtener_config() {
     instruction_delay    = config_get_int_value(config, "INSTRUCTION_DELAY");
     allocation_strategy  = config_get_string_value(config, "ALLOCATION_STRATEGY");
     compaction_delay     = config_get_int_value(config, "COMPACTION_DELAY");
+    segment_max_size     = config_get_int_value(config, "SEGMENT_MAX_SIZE");
 }
 
 
+
+// Traduce (pid, dir_logica) a direccion fisica, con el mismo esquema que usa
+// la MMU de la CPU: numero de segmento = dir_logica / SEGMENT_MAX_SIZE (el
+// id_segmento que el proceso eligio al pedir el MEM_ALLOC). Devuelve false si
+// el segmento no existe o si el pedido se pasa del limite del segmento.
+bool traducir_direccion(int pid, uint32_t dir_logica, uint32_t tamanio, uint32_t* dir_fisica) {
+    t_proceso_km* proceso = NULL;
+    for (int i = 0; i < list_size(lista_procesos); i++) {
+        t_proceso_km* p = list_get(lista_procesos, i);
+        if (p->pid == pid) { proceso = p; break; }
+    }
+    if (proceso == NULL) return false;
+
+    int num_segmento         = dir_logica / segment_max_size;
+    uint32_t desplazamiento  = dir_logica % segment_max_size;
+
+    t_segmento* segmento = NULL;
+    for (int i = 0; i < list_size(proceso->segmentos); i++) {
+        t_segmento* s = list_get(proceso->segmentos, i);
+        if (s->id_segmento == num_segmento) { segmento = s; break; }
+    }
+    if (segmento == NULL) return false;
+    if (desplazamiento + tamanio > segmento->limite) return false;
+
+    *dir_fisica = segmento->base + desplazamiento;
+    return true;
+}
 
 // Atiende las operaciones que el Kernel Scheduler envía a KM.
 static void manejar_kernel_scheduler(int socket) {
@@ -229,6 +258,61 @@ static void manejar_kernel_scheduler(int socket) {
                 finalizar_proceso((int)pid);
                 break;
             }
+            case LEER_MEMORIA: {
+                t_list* datos = recibir_paquete(socket);
+                uint32_t pid        = *(uint32_t*) list_get(datos, 0);
+                uint32_t dir_logica = *(uint32_t*) list_get(datos, 1);
+                uint32_t tam        = *(uint32_t*) list_get(datos, 2);
+                list_destroy_and_destroy_elements(datos, free);
+
+                uint32_t dir_fisica = 0;
+                int ok = traducir_direccion((int)pid, dir_logica, tam, &dir_fisica) ? 1 : 0;
+                void* bytes = NULL;
+                if (ok) {
+                    bytes = leer_de_memoria(dir_fisica, tam);
+                    log_info(logger, "## PID: %d - Lectura - Dir. Física: %d - Tamaño: %d", pid, dir_fisica, tam);
+                } else {
+                    log_error(logger, "LEER_MEMORIA: PID %d - direccion logica %u (tam %u) invalida", pid, dir_logica, tam);
+                }
+
+                t_paquete* resp = crear_paquete();
+                resp->codigo_operacion = LEER_MEMORIA;
+                agregar_a_paquete(resp, &ok, sizeof(int));
+                if (ok) {
+                    agregar_a_paquete(resp, &tam, sizeof(uint32_t));
+                    agregar_a_paquete(resp, bytes, tam);
+                }
+                pthread_mutex_lock(&mutex_socket_scheduler);
+                enviar_paquete(resp, socket);
+                pthread_mutex_unlock(&mutex_socket_scheduler);
+                eliminar_paquete(resp);
+                free(bytes);
+                break;
+            }
+            case ESCRIBIR_MEMORIA: {
+                t_list* datos = recibir_paquete(socket);
+                uint32_t pid        = *(uint32_t*) list_get(datos, 0);
+                uint32_t dir_logica = *(uint32_t*) list_get(datos, 1);
+                uint32_t tam        = *(uint32_t*) list_get(datos, 2);
+                void* bytes         = list_get(datos, 3);
+
+                uint32_t dir_fisica = 0;
+                int ok = traducir_direccion((int)pid, dir_logica, tam, &dir_fisica) ? 1 : 0;
+                if (ok) {
+                    escribir_en_memoria(dir_fisica, bytes, tam);
+                    log_info(logger, "## PID: %d - Escritura - Dir. Física: %d - Tamaño: %d", pid, dir_fisica, tam);
+                } else {
+                    log_error(logger, "ESCRIBIR_MEMORIA: PID %d - direccion logica %u (tam %u) invalida", pid, dir_logica, tam);
+                }
+                list_destroy_and_destroy_elements(datos, free);
+
+                int cod_resp = ESCRIBIR_MEMORIA;
+                pthread_mutex_lock(&mutex_socket_scheduler);
+                send(socket, &cod_resp, sizeof(int), 0);
+                send(socket, &ok, sizeof(int), 0);
+                pthread_mutex_unlock(&mutex_socket_scheduler);
+                break;
+            }
             default:
                 log_warning(logger, "Operacion %d no implementada en KM", cod_op);
                 break;
@@ -241,7 +325,7 @@ static void manejar_kernel_scheduler(int socket) {
 
 // Atiende las operaciones que una CPU envía a KM (instrucciones, contexto, memoria).
 static void manejar_cpu_km(int socket, int cpu_id) {
-    log_info(logger, "## CPU %d conectada", cpu_id);
+    log_info(logger, "## CPU %d Conectada", cpu_id);
 
     int cod_op;
     while ((cod_op = recibir_operacion(socket)) != -1) {
@@ -258,7 +342,7 @@ static void manejar_cpu_km(int socket, int cpu_id) {
                 send(socket, &dummy_op, sizeof(int), 0);
 
                 if (instruccion != NULL) {
-                    log_info(logger, "## PID: %d - Obtener instruccion: %d Instruccion: %s", pid, pc, instruccion);
+                    log_info(logger, "## PID: %d - Obtener instrucción: %d - Instrucción: %s", pid, pc, instruccion);
                     int length = strlen(instruccion) + 1;
                     send(socket, &length, sizeof(int), 0);
                     send(socket, instruccion, length, 0);
@@ -420,27 +504,64 @@ t_memory_stick_info* encontrar_memory_stick(uint32_t dir_fisica, uint32_t* dir_l
     return NULL;
 }
 
-// Se llama cuando un recv/send contra un Memory Stick falla (desconexión).
-// Lo saca de la lista y avisa BSOD al scheduler.
+// Se llama cuando se detecta que un Memory Stick se desconecto, ya sea porque
+// un recv/send puntual fallo (leer_de_memoria/escribir_en_memoria) o porque el
+// hilo de vigilancia (hilo_vigilar_memory_stick) lo detecto estando ocioso.
+// Idempotente: si dos hilos lo detectan casi al mismo tiempo, solo el primero
+// que logra sacarlo de memory_sticks reporta el BSOD; el resto no hace nada.
 void reportar_corrupcion_memoria(t_memory_stick_info* memStick) {
-    log_error(logger, "## Memory Stick (dir. inicio %d) desconectado: CORRUPCION DE MEMORIA",
-              memStick->dir_inicio);
-
     pthread_mutex_lock(&mutex_ms);
+    bool encontrado = false;
     for (int i = 0; i < list_size(memory_sticks); i++) {
         if (list_get(memory_sticks, i) == memStick) {
             list_remove(memory_sticks, i);
+            encontrado = true;
             break;
         }
     }
-    memoria_total -= memStick->tamanio;
+    if (encontrado) memoria_total -= memStick->tamanio;
     pthread_mutex_unlock(&mutex_ms);
+
+    if (!encontrado) return; // ya fue reportado por otro hilo
+
+    log_error(logger, "## Memory Stick (dir. inicio %d) desconectado: CORRUPCION DE MEMORIA",
+              memStick->dir_inicio);
 
     if (socket_scheduler != -1) {
         int cod_op = CORRUPCION_MEMORIA;
         pthread_mutex_lock(&mutex_socket_scheduler);
         send(socket_scheduler, &cod_op, sizeof(int), 0);
         pthread_mutex_unlock(&mutex_socket_scheduler);
+    }
+}
+
+// Vigila pasivamente la conexion de un Memory Stick mientras esta ocioso (sin
+// lecturas/escrituras en curso), para detectar su desconexion aunque nadie le
+// este pidiendo datos. Usa MSG_PEEK: mira si hay bytes o si el socket se cerro
+// sin sacarlos de la cola, para no robarle datos a una lectura/escritura real
+// que este en curso en simultaneo (ese era el bug del watcher viejo).
+static void* hilo_vigilar_memory_stick(void* arg) {
+    t_memory_stick_info* memStick = (t_memory_stick_info*) arg;
+    char probe;
+
+    while (1) {
+        usleep_ei(500 * 1000);
+
+        ssize_t r = recv(memStick->socket, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            reportar_corrupcion_memoria(memStick);
+            return NULL;
+        }
+
+        // Si ya fue reportado por otro camino (una lectura/escritura real que
+        // fallo mientras esperabamos), dejar de vigilar.
+        pthread_mutex_lock(&mutex_ms);
+        bool sigue_conectado = false;
+        for (int i = 0; i < list_size(memory_sticks); i++) {
+            if (list_get(memory_sticks, i) == memStick) { sigue_conectado = true; break; }
+        }
+        pthread_mutex_unlock(&mutex_ms);
+        if (!sigue_conectado) return NULL;
     }
 }
 
@@ -551,8 +672,9 @@ static void manejar_memory_stick(int socket, int tamanio) {
     list_add(lista_huecos, nuevo_hueco);
     pthread_mutex_unlock(&mutex_ms);
 
-    log_info(logger, "## Memory Stick de %d bytes conectado en %s:%s (dir. %d - %d)",
-             memStick->tamanio, memStick->ip, memStick->puerto,
+    log_info(logger, "## Memory Stick de %d bytes Conectada", memStick->tamanio);
+    log_info(logger, "## Memory Stick en %s:%s (dir. %d - %d)",
+             memStick->ip, memStick->puerto,
              memStick->dir_inicio,
              memStick->dir_inicio + memStick->tamanio - 1);
 
@@ -568,9 +690,12 @@ static void manejar_memory_stick(int socket, int tamanio) {
         pthread_mutex_unlock(&mutex_socket_scheduler);
     }
 
-    // No dejamos un hilo escuchando este socket: leer_de_memoria/escribir_en_memoria
-    // lo van a seguir usando para las lecturas y escrituras reales, y detectan la
-    // desconexión ellas mismas (recv <= 0) llamando a reportar_corrupcion_memoria.
+    // leer_de_memoria/escribir_en_memoria detectan la desconexion ellas mismas
+    // (recv <= 0) mientras hay operaciones en curso; este hilo cubre el caso en
+    // que el Memory Stick se desconecta estando ocioso.
+    pthread_t hilo_vigilancia;
+    pthread_create(&hilo_vigilancia, NULL, hilo_vigilar_memory_stick, memStick);
+    pthread_detach(hilo_vigilancia);
 }
 
 // Loop principal: acepta conexiones de Memory Sticks, CPUs y el Kernel Scheduler.
@@ -758,6 +883,12 @@ void compactar_memoria() {
 }
 
 int crear_segmento(int pid, int id_seg, uint32_t tamano) {
+    if (tamano > (uint32_t) segment_max_size) {
+        log_error(logger, "crear_segmento: PID %d - tamano %d supera SEGMENT_MAX_SIZE (%d)",
+                  pid, tamano, segment_max_size);
+        return -1;
+    }
+
     t_hueco* hueco = encontrar_hueco(tamano);
 
     if (hueco != NULL) {

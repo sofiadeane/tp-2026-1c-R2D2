@@ -39,6 +39,7 @@ typedef struct {
     char tipo[16];      // "SLEEP", "STDIN" o "STDOUT"
     int param_int;      // milisegundos (SLEEP), longitud (STDIN), o tamaño (STDOUT)
     char* param_str;    // el mensaje a imprimir (solo para STDOUT, sino es NULL)
+    uint32_t dir_logica; // direccion logica del pedido (STDIN/STDOUT), para hablar con Kernel Memory
 } t_io_pedido;
 
 // Representa un módulo IO conectado

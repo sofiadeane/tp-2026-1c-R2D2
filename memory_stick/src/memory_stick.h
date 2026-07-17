@@ -18,7 +18,7 @@ extern pthread_mutex_t mutex_memoria;
 extern int socket_kernel_memory;
 extern int memory_delay; // ms que demora cada acceso (MEMORY_DELAY)
 
-void obtener_config();
+void obtener_config(char* config_path);
 t_log* iniciar_logger(void);
 void terminar_programa(int conexion, t_log* logger, t_config* config);
 

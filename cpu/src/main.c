@@ -110,76 +110,67 @@ static int buscar_ms(uint32_t dir_fisica) {
     return -1;
 }
 
+// Un pedido de lectura/escritura puede abarcar mas de un Memory Stick (2 o mas):
+// se va partiendo en tramos, uno por cada MS involucrado, hasta cubrir tam bytes.
 void leer_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* dest) {
-    int i = buscar_ms(dir_fisica);
-    uint32_t dir_local = dir_fisica - lista_ms[i].base_fisica;
-    uint32_t espacio   = lista_ms[i].tamanio - dir_local;
+    uint32_t restante  = tam;
+    uint32_t dir_actual = dir_fisica;
+    char* destino = (char*) dest;
 
-    if (tam <= espacio) {
-        // todo el acceso cae en un solo MS
-        int op = LEER_MEMORIA;
-        send(lista_ms[i].socket, &op, sizeof(int), 0);
-        send(lista_ms[i].socket, &dir_local, sizeof(uint32_t), 0);
-        send(lista_ms[i].socket, &tam, sizeof(uint32_t), 0);
-        recv(lista_ms[i].socket, dest, tam, MSG_WAITALL);
-    } else {
-        // el acceso cruza al MS siguiente
-        uint32_t tam1 = espacio;
-        uint32_t tam2 = tam - espacio;
-        uint32_t dir2 = 0; // el siguiente MS empieza desde 0
+    while (restante > 0) {
+        int i = buscar_ms(dir_actual);
+        if (i == -1) {
+            log_error(logger, "leer_bytes_ms: no se encontro Memory Stick para dir. fisica %u", dir_actual);
+            return;
+        }
+        uint32_t dir_local = dir_actual - lista_ms[i].base_fisica;
+        uint32_t espacio   = lista_ms[i].tamanio - dir_local;
+        uint32_t a_leer    = restante < espacio ? restante : espacio;
 
         int op = LEER_MEMORIA;
         send(lista_ms[i].socket, &op, sizeof(int), 0);
         send(lista_ms[i].socket, &dir_local, sizeof(uint32_t), 0);
-        send(lista_ms[i].socket, &tam1, sizeof(uint32_t), 0);
-        recv(lista_ms[i].socket, dest, tam1, MSG_WAITALL);
+        send(lista_ms[i].socket, &a_leer, sizeof(uint32_t), 0);
+        recv(lista_ms[i].socket, destino, a_leer, MSG_WAITALL);
 
-        op = LEER_MEMORIA;
-        send(lista_ms[i + 1].socket, &op, sizeof(int), 0);
-        send(lista_ms[i + 1].socket, &dir2, sizeof(uint32_t), 0);
-        send(lista_ms[i + 1].socket, &tam2, sizeof(uint32_t), 0);
-        recv(lista_ms[i + 1].socket, (char*)dest + tam1, tam2, MSG_WAITALL);
+        destino    += a_leer;
+        dir_actual += a_leer;
+        restante   -= a_leer;
     }
+
     uint32_t valor_log = 0;
     memcpy(&valor_log, dest, tam < sizeof(uint32_t) ? tam : sizeof(uint32_t));
     log_info(logger, "PID: %d - Acción: LEER - Dirección Física: %d - Valor: %u", cpu_pid_actual, dir_fisica, valor_log);
 }
 
 void escribir_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* src) {
-    int i = buscar_ms(dir_fisica);
-    uint32_t dir_local = dir_fisica - lista_ms[i].base_fisica;
-    uint32_t espacio   = lista_ms[i].tamanio - dir_local;
+    uint32_t restante  = tam;
+    uint32_t dir_actual = dir_fisica;
+    char* origen = (char*) src;
 
-    if (tam <= espacio) {
-        // todo el acceso cae en un solo MS
-        int op = ESCRIBIR_MEMORIA;
-        send(lista_ms[i].socket, &op, sizeof(int), 0);
-        send(lista_ms[i].socket, &dir_local, sizeof(uint32_t), 0);
-        send(lista_ms[i].socket, &tam, sizeof(uint32_t), 0);
-        send(lista_ms[i].socket, src, tam, 0);
-        int ok;
-        recv(lista_ms[i].socket, &ok, sizeof(int), MSG_WAITALL);
-    } else {
-        // el acceso cruza al MS siguiente
-        uint32_t tam1 = espacio;
-        uint32_t tam2 = tam - espacio;
-        uint32_t dir2 = 0;
+    while (restante > 0) {
+        int i = buscar_ms(dir_actual);
+        if (i == -1) {
+            log_error(logger, "escribir_bytes_ms: no se encontro Memory Stick para dir. fisica %u", dir_actual);
+            return;
+        }
+        uint32_t dir_local = dir_actual - lista_ms[i].base_fisica;
+        uint32_t espacio   = lista_ms[i].tamanio - dir_local;
+        uint32_t a_escribir = restante < espacio ? restante : espacio;
 
         int op = ESCRIBIR_MEMORIA;
         send(lista_ms[i].socket, &op, sizeof(int), 0);
         send(lista_ms[i].socket, &dir_local, sizeof(uint32_t), 0);
-        send(lista_ms[i].socket, &tam1, sizeof(uint32_t), 0);
-        send(lista_ms[i].socket, src, tam1, 0);
+        send(lista_ms[i].socket, &a_escribir, sizeof(uint32_t), 0);
+        send(lista_ms[i].socket, origen, a_escribir, 0);
         int ok;
         recv(lista_ms[i].socket, &ok, sizeof(int), MSG_WAITALL);
 
-        op = ESCRIBIR_MEMORIA;
-        send(lista_ms[i + 1].socket, &op, sizeof(int), 0);
-        send(lista_ms[i + 1].socket, &dir2, sizeof(uint32_t), 0);
-        send(lista_ms[i + 1].socket, &tam2, sizeof(uint32_t), 0);
-        send(lista_ms[i + 1].socket, (char*)src + tam1, tam2, 0);
-        recv(lista_ms[i + 1].socket, &ok, sizeof(int), MSG_WAITALL);
+        origen     += a_escribir;
+        dir_actual += a_escribir;
+        restante   -= a_escribir;
     }
+
     uint32_t valor_log = 0;
     memcpy(&valor_log, src, tam < sizeof(uint32_t) ? tam : sizeof(uint32_t));
     log_info(logger, "PID: %d - Acción: ESCRIBIR - Dirección Física: %d - Valor: %u", cpu_pid_actual, dir_fisica, valor_log);
@@ -467,7 +458,7 @@ void ciclo_cpu(void) {
         string_array_destroy(partes);
         free(instruccion);
         if (hay_interrupcion) {
-            log_info(logger, "## PID: %d - Interrupcion recibida", pid);
+            log_info(logger, "## Interrupción recibida");
             seguir_ejecutando = false;
         }
         }
@@ -555,7 +546,9 @@ int main(int argc, char* argv[]) {
    obtener_config(argv[1]);
    cpu_id = atoi(argv[2]);
 
-   logger = log_create("cpu.log", "CPU", true, log_level);
+   char nombre_log[32];
+   snprintf(nombre_log, sizeof(nombre_log), "cpu_%d.log", cpu_id);
+   logger = log_create(nombre_log, "CPU", true, log_level);
 
     // conexion a Kernel Scheduler 
    socket_kscheduler = crear_conexion(ip_kscheduler, puerto_kscheduler);
