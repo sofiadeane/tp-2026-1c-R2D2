@@ -11,6 +11,7 @@ t_list* lista_huecos;
 char* allocation_strategy;
 char* ruta_scripts;
 int instruction_delay;
+int compaction_delay;
 
 // Lista de Memory Sticks conectados (cada uno representa una franja del espacio físico)
 t_list* memory_sticks;
@@ -66,6 +67,7 @@ void obtener_config() {
     ruta_scripts         = config_get_string_value(config, "SCRIPTS_BASEPATH");
     instruction_delay    = config_get_int_value(config, "INSTRUCTION_DELAY");
     allocation_strategy  = config_get_string_value(config, "ALLOCATION_STRATEGY");
+    compaction_delay     = config_get_int_value(config, "COMPACTION_DELAY");
 }
 
 
@@ -116,6 +118,29 @@ static void manejar_kernel_scheduler(int socket) {
                 list_destroy_and_destroy_elements(datos, free);
 
                 int resultado = crear_segmento((int)pid, id_seg, tam);
+
+                if (resultado == -2) {
+                    // Hay memoria libre pero dispersa: necesitamos compactar.
+                    // Avisamos al scheduler, esperamos que desaloje todas las CPUs,
+                    // compactamos, y avisamos que terminamos. Todo en línea.
+                    log_info(logger, "## PID:%d Seg:%d - Sin hueco contiguo. Solicitando compactacion.", pid, id_seg);
+
+                    int cod_inicio = INICIAR_COMPACTACION;
+                    send(socket, &cod_inicio, sizeof(int), 0);
+
+                    // Bloqueamos hasta que el scheduler confirme que desalojó todas las CPUs
+                    int confirmacion;
+                    recv(socket, &confirmacion, sizeof(int), MSG_WAITALL);
+
+                    compactar_memoria();
+
+                    int cod_fin = FIN_COMPACTACION;
+                    send(socket, &cod_fin, sizeof(int), 0);
+
+                    // Reintentamos crear el segmento ahora que la memoria está compactada
+                    resultado = crear_segmento((int)pid, id_seg, tam);
+                    log_info(logger, "## Compactacion completa. Resultado de creacion de segmento: %d", resultado);
+                }
 
                 int cod_resp = SEGMENTO_CREADO;
                 send(socket, &cod_resp, sizeof(int), 0);
@@ -556,6 +581,79 @@ int crear_proceso(int pid, char* path) {
     return 0; 
 }
 
+// Devuelve true si el segmento A empieza antes que el B en memoria.
+// Lo usa list_sort para ordenar segmentos de menor a mayor base.
+static bool comparar_por_base(void* a, void* b) {
+    return ((t_segmento*)a)->base < ((t_segmento*)b)->base;
+}
+
+// Mueve todos los segmentos activos al principio de la memoria física,
+// eliminando los huecos que hay entre ellos.
+// Al terminar queda un único hueco grande al final.
+void compactar_memoria() {
+    log_info(logger, "## Iniciando compactacion de memoria");
+
+    // --- Paso 1: juntamos todos los segmentos de todos los procesos ---
+    // Creamos una lista temporal con punteros a los segmentos (no los copiamos).
+    t_list* segmentos_a_mover = list_create();
+    for (int i = 0; i < list_size(lista_procesos); i++) {
+        t_proceso_km* proceso_actual = list_get(lista_procesos, i);
+        for (int j = 0; j < list_size(proceso_actual->segmentos); j++) {
+            list_add(segmentos_a_mover, list_get(proceso_actual->segmentos, j));
+        }
+    }
+
+    // --- Paso 2: los ordenamos por dirección base, de menor a mayor ---
+    list_sort(segmentos_a_mover, comparar_por_base);
+
+    // --- Paso 3: movemos cada segmento hacia el principio ---
+    uint32_t siguiente_base_libre = 0;
+
+    for (int i = 0; i < list_size(segmentos_a_mover); i++) {
+        t_segmento* segmento_actual = list_get(segmentos_a_mover, i);
+
+        if (segmento_actual->base != siguiente_base_libre) {
+            // Leemos los bytes del segmento desde su posición actual en el Memory Stick
+            void* datos = leer_de_memoria(segmento_actual->base, segmento_actual->limite);
+            // Los escribimos en la nueva posición (más cerca del principio)
+            escribir_en_memoria(siguiente_base_libre, datos, segmento_actual->limite);
+            free(datos);
+
+            log_info(logger, "## Compactacion: segmento %d movido de %u a %u (tam=%u)",
+                     segmento_actual->id_segmento, segmento_actual->base, siguiente_base_libre, segmento_actual->limite);
+
+            // Actualizamos la base en la estructura del proceso.
+            // Cuando la CPU pida el contexto, recibirá la dirección nueva.
+            segmento_actual->base = siguiente_base_libre;
+        }
+
+        siguiente_base_libre += segmento_actual->limite;
+    }
+
+    // La lista temporal ya no se necesita.
+    // Usamos list_destroy (sin destroy_elements) porque los segmentos siguen vivos
+    // dentro de sus procesos — solo queríamos un listado auxiliar para ordenar.
+    list_destroy(segmentos_a_mover);
+
+    // --- Paso 4: reconstruimos lista_huecos con un único hueco al final ---
+    list_destroy_and_destroy_elements(lista_huecos, free);
+    lista_huecos = list_create();
+
+    if (siguiente_base_libre < memoria_total) {
+        t_hueco* hueco_final = malloc(sizeof(t_hueco));
+        hueco_final->base   = siguiente_base_libre;
+        hueco_final->limite = memoria_total - siguiente_base_libre;
+        list_add(lista_huecos, hueco_final);
+        log_info(logger, "## Compactacion terminada. Hueco libre: base=%u tamaño=%u",
+                 hueco_final->base, hueco_final->limite);
+    } else {
+        log_info(logger, "## Compactacion terminada. Memoria completamente ocupada.");
+    }
+
+    // --- Paso 5: esperamos el delay configurado (en milisegundos → microsegundos) ---
+    usleep((useconds_t)compaction_delay * 1000);
+}
+
 int crear_segmento(int pid, int id_seg, uint32_t tamano) {
     t_hueco* hueco = encontrar_hueco(tamano);
 
@@ -587,8 +685,19 @@ int crear_segmento(int pid, int id_seg, uint32_t tamano) {
         log_info(logger, "## PID: %d - Segmento %d creado en base %d, tamaño %d", pid, id_seg, nuevo_segmento->base, tamano);
         return 0;
     } else {
-        // Lógica de compactación o error por falta de espacio 
-        return -1; 
+        // No hay hueco contiguo. Calculamos cuanta memoria libre hay en total.
+        uint32_t libre_total = 0;
+        for (int i = 0; i < list_size(lista_huecos); i++) {
+            t_hueco* hueco_actual = list_get(lista_huecos, i);
+            libre_total += hueco_actual->limite;
+        }
+        if (libre_total >= tamano) {
+            // Hay suficiente memoria libre pero dispersa: compactar ayudaría
+            return -2;
+        } else {
+            // Ni compactando habría espacio suficiente
+            return -1;
+        }
     }
 }
 

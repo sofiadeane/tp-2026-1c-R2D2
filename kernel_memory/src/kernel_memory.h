@@ -82,6 +82,10 @@ void obtener_config();
 void aceptar_clientes_km(int socket_servidor);
 void atender_cliente(int socket_cliente, char* tipo_cliente);
 
+// Compactación
+extern int compaction_delay;
+void compactar_memoria();
+
 // Gestión de segmentos y procesos
 t_hueco* encontrar_hueco(uint32_t tamano);
 int crear_proceso(int pid, char* path);

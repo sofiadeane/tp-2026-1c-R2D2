@@ -5,8 +5,9 @@
 #include <utils/hello.h>
 #include <utils/utils.h>
 
-#define DESALOJO_POR_PRIORIDAD 1
-#define DESALOJO_POR_QUANTUM   2
+#define DESALOJO_POR_PRIORIDAD    1
+#define DESALOJO_POR_QUANTUM      2
+#define DESALOJO_POR_COMPACTACION 3
 
 typedef struct {
     uint32_t pid;

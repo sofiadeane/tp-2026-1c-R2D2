@@ -50,6 +50,22 @@ pthread_mutex_t mutex_pedido_km;
 sem_t sem_resultado_km;
 int resultado_pedido_km;
 
+// --- Variables para compactacion ---
+// Se postea una vez por cada CPU que devuelve su proceso al ser desalojada.
+sem_t sem_cpus_desalojadas;
+// Guarda los PCBs desalojados por compactacion para reponerlos en READY al terminar.
+t_list* pcbs_en_espera_compactacion = NULL;
+// Cuantas CPUs tenemos que esperar que devuelvan su proceso.
+int cpus_a_esperar = 0;
+// PID del proceso que hizo MEM_ALLOC y esta esperando respuesta de KM.
+// Ese proceso ya no esta ejecutando instrucciones, entonces NO interrumpimos su CPU.
+uint32_t pid_esperando_km = UINT32_MAX;
+// Bandera que indica si hay una compactacion en curso.
+// Mientras sea true, el planificador corto plazo no despacha nuevos procesos.
+bool compactando = false;
+pthread_mutex_t mutex_compactando = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t cond_compactacion_terminada = PTHREAD_COND_INITIALIZER;
+
 t_cpu* obtener_proxima_cpu_libre();
 
 void enviar_pcb_a_cpu(t_cpu* cpu, t_pcb* pcb);
@@ -301,6 +317,76 @@ void* hilo_escucha_memoria(void* arg) {
                 recv(socket_kernel_memory, &resultado_pedido_km, sizeof(int), MSG_WAITALL);
                 sem_post(&sem_resultado_km);
                 break;
+
+            case INICIAR_COMPACTACION: {
+                pthread_mutex_lock(&mutex_compactando);
+                compactando = true;
+                pthread_mutex_unlock(&mutex_compactando);
+
+                log_info(logger, "## KM pide compactacion - desalojando todas las CPUs");
+
+                // Contamos cuantas CPUs hay que interrumpir y les mandamos la interrupcion
+                cpus_a_esperar = 0;
+                pthread_mutex_lock(&mutex_lista_todos_pcb);
+                for (int i = 0; i < list_size(lista_todos_pcb); i++) {
+                    t_pcb* pcb = list_get(lista_todos_pcb, i);
+
+                    // Solo interrumpimos los que estan ejecutando (EXEC)
+                    // y que NO son el proceso que esta esperando respuesta de KM
+                    // (ese ya no corre instrucciones, no tiene sentido interrumpirlo)
+                    if (pcb->estado != EXEC) continue;
+                    if (pcb->pid == pid_esperando_km) continue;
+
+                    pcb->motivo_desalojo = DESALOJO_POR_COMPACTACION;
+                    cpus_a_esperar++;
+
+                    // Buscamos el socket de interrupcion de esa CPU y le mandamos la senal
+                    pthread_mutex_lock(&mutex_cpus);
+                    for (int j = 0; j < list_size(cpus_conectadas); j++) {
+                        t_cpu* cpu_a_interrumpir = list_get(cpus_conectadas, j);
+                        if (cpu_a_interrumpir->socket == pcb->cpu_socket) {
+                            enviar_interrupcion(cpu_a_interrumpir->socket_interrupt);
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&mutex_cpus);
+                }
+                pthread_mutex_unlock(&mutex_lista_todos_pcb);
+
+                // Esperamos a que cada CPU interrumpida devuelva su proceso.
+                // recibir_pcb_de_cpu() hace sem_post una vez por cada una.
+                for (int i = 0; i < cpus_a_esperar; i++) {
+                    sem_wait(&sem_cpus_desalojadas);
+                }
+
+                log_info(logger, "## Todas las CPUs desalojadas. Avisando a KM que puede compactar.");
+                int aviso_cpus_desalojadas = CPUS_DESALOJADAS;
+                send(socket_kernel_memory, &aviso_cpus_desalojadas, sizeof(int), 0);
+                break;
+            }
+
+            case FIN_COMPACTACION: {
+                pthread_mutex_lock(&mutex_compactando);
+                compactando = false;
+                pthread_cond_broadcast(&cond_compactacion_terminada);
+                pthread_mutex_unlock(&mutex_compactando);
+
+                log_info(logger, "## KM termino de compactar. Reponiendo procesos en READY.");
+
+                // Volvemos a poner en READY todos los procesos que habiamos guardado.
+                // desalojo_por_compactacion() los agrega al frente de su cola (ya existia en la rama).
+                for (int i = 0; i < list_size(pcbs_en_espera_compactacion); i++) {
+                    t_pcb* pcb = list_get(pcbs_en_espera_compactacion, i);
+                    desalojo_por_compactacion(pcb);
+                    sem_post(&sem_cpus_libres); // la CPU de ese proceso quedo libre
+                    log_info(logger, "## (%d) Vuelve a READY tras compactacion.", pcb->pid);
+                }
+
+                // Vaciamos la lista (los PCBs siguen vivos en sus colas, no los liberamos)
+                list_clean(pcbs_en_espera_compactacion);
+                break;
+            }
+
             case -1:
                 log_error(logger, "Se perdio la conexion con Kernel Memory.");
                 exit(EXIT_FAILURE);
@@ -334,6 +420,13 @@ void* hilo_planificador_largo_plazo(void* arg) {
 
 void* hilo_planificador_corto_plazo(void* arg) {
     while (1) {
+        // Si hay una compactacion en curso, esperamos a que termine antes de despachar.
+        pthread_mutex_lock(&mutex_compactando);
+        while (compactando) {
+            pthread_cond_wait(&cond_compactacion_terminada, &mutex_compactando);
+        }
+        pthread_mutex_unlock(&mutex_compactando);
+
         sem_wait(&sem_procesos_en_ready_global);
         sem_wait(&sem_cpus_libres);
 
@@ -560,6 +653,7 @@ void desalojo_por_compactacion(t_pcb* pcb) {
 }
 
 void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
+    // Marcamos la CPU como libre en la lista de CPUs conectadas
     pthread_mutex_lock(&mutex_cpus);
     for(int i = 0; i < list_size(cpus_conectadas); i++) {
         t_cpu* cpu = list_get(cpus_conectadas, i);
@@ -569,6 +663,21 @@ void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
         }
     }
     pthread_mutex_unlock(&mutex_cpus);
+
+    // Caso especial: la CPU fue desalojada para compactar memoria.
+    // No la devolvemos al planificador todavia — la guardamos para reponerla en READY
+    // una vez que KM termine de compactar y mande FIN_COMPACTACION.
+    if (pcb_actualizado->motivo_desalojo == DESALOJO_POR_COMPACTACION) {
+        pcb_actualizado->motivo_desalojo = 0;
+        pcb_actualizado->socket_cpu_asignada = -1;
+        list_add(pcbs_en_espera_compactacion, pcb_actualizado);
+        log_info(logger, "## (%d) CPU devuelta por compactacion. Esperando FIN_COMPACTACION.", pcb_actualizado->pid);
+        // Avisamos que una CPU mas ya entrego su proceso
+        sem_post(&sem_cpus_desalojadas);
+        return;
+    }
+
+    // Caso normal: la CPU volvio por quantum, prioridad u otro motivo
     sem_post(&sem_cpus_libres);
     pcb_actualizado->socket_cpu_asignada = -1;
     
@@ -733,6 +842,9 @@ int main(int argc, char* argv[]){
     pthread_mutex_init(&mutex_cpus, NULL);
     sem_init(&sem_cpus_libres, 0, 0);
     inicializar_colas_ready();
+
+    sem_init(&sem_cpus_desalojadas, 0, 0);
+    pcbs_en_espera_compactacion = list_create();
 
     pthread_mutex_init(&mutex_new, NULL);
     sem_init(&sem_procesos_en_new, 0, 0);
@@ -1117,6 +1229,11 @@ void manejar_op_cpu(int socket, int op_code) {
             int id_seg = *(int*) list_get(datos, 2);
             uint32_t tam = *(uint32_t*) list_get(datos, 3);
 
+            // Avisamos que este proceso va a quedar esperando respuesta de KM.
+            // Si se pide compactacion mientras tanto, su CPU no sera interrumpida
+            // porque el proceso ya no esta ejecutando instrucciones.
+            pid_esperando_km = pid;
+
             pthread_mutex_lock(&mutex_pedido_km);
 
             t_paquete* pedido = crear_paquete();
@@ -1131,6 +1248,9 @@ void manejar_op_cpu(int socket, int op_code) {
             int resultado = resultado_pedido_km;
 
             pthread_mutex_unlock(&mutex_pedido_km);
+
+            // Ya recibimos la respuesta, limpiamos el marcador
+            pid_esperando_km = UINT32_MAX;
 
             if (resultado == 0) {
                 log_info(logger, "## (%d) Segmento %d creado", pid, id_seg);
