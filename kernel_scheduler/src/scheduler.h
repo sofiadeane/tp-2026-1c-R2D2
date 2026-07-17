@@ -4,8 +4,9 @@
 #include <utils/hello.h>
 #include <utils/utils.h>
 
-#define DESALOJO_POR_PRIORIDAD 1
-#define DESALOJO_POR_QUANTUM   2
+#define DESALOJO_POR_PRIORIDAD    1
+#define DESALOJO_POR_QUANTUM      2
+#define DESALOJO_POR_COMPACTACION 3
 
 typedef struct {
     uint32_t pid;
@@ -79,6 +80,7 @@ void bloqueado_por_irse_a_io(t_pcb* pcb, char* nombre_io, t_io_pedido* pedido);
 
 // Funciones de mutex
 t_mutex_simulado* buscar_mutex(const char* nombre);
+void crear_mutex_si_no_existe(const char* nombre);
 t_pcb* buscar_pcb_por_pid(uint32_t pid);
 void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex);
 void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex);

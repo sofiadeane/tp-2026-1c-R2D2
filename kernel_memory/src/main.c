@@ -27,6 +27,10 @@ int swap_total_size = 0;
 t_list* lista_bloques_swap_libres;
 bool bloques_swap_inicializados = false;
 
+int compaction_delay; // ms que dura la compactacion (COMPACTION_DELAY)
+
+void compactar_memoria(); // forward declaration (definida mas abajo)
+
 int main(int argc, char* argv[]) {
     saludar("kernel_memory");
     obtener_config();
@@ -66,6 +70,7 @@ void obtener_config() {
     ruta_scripts         = config_get_string_value(config, "SCRIPTS_BASEPATH");
     instruction_delay    = config_get_int_value(config, "INSTRUCTION_DELAY");
     allocation_strategy  = config_get_string_value(config, "ALLOCATION_STRATEGY");
+    compaction_delay     = config_get_int_value(config, "COMPACTION_DELAY");
 }
 
 
@@ -73,7 +78,7 @@ void obtener_config() {
 // Atiende las operaciones que el Kernel Scheduler envía a KM.
 static void manejar_kernel_scheduler(int socket) {
     socket_scheduler = socket;
-    log_info(logger, "## Kernel Scheduler conectado");
+    log_info(logger, "## Kernel Scheduler Conectado - FD del socket: %d", socket);
 
     int cod_op;
     while ((cod_op = recibir_operacion(socket)) != -1) {
@@ -119,6 +124,30 @@ static void manejar_kernel_scheduler(int socket) {
 
                 int resultado = crear_segmento((int)pid, id_seg, tam);
 
+                if (resultado == -2) {
+                    // Hay espacio pero fragmentado: iniciar protocolo de compactacion
+                    log_info(logger, "## Inicio de compactación");
+
+                    int cod = INICIAR_COMPACTACION;
+                    send(socket, &cod, sizeof(int), 0);
+
+                    // Esperar que KS desaloje todas las CPUs
+                    int confirmacion;
+                    recv(socket, &confirmacion, sizeof(int), MSG_WAITALL);
+
+                    // Mover todos los segmentos al inicio de la memoria fisica
+                    compactar_memoria();
+                    usleep(compaction_delay * 1000);
+
+                    log_info(logger, "## Fin de compactación");
+
+                    int fin = FIN_COMPACTACION;
+                    send(socket, &fin, sizeof(int), 0);
+
+                    // Reintentar con la memoria ya compactada
+                    resultado = crear_segmento((int)pid, id_seg, tam);
+                }
+
                 int cod_resp = SEGMENTO_CREADO;
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &resultado, sizeof(int), 0);
@@ -136,6 +165,13 @@ static void manejar_kernel_scheduler(int socket) {
                 int resultado = 0;
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &resultado, sizeof(int), 0);
+                break;
+            }
+            case FIN_PROCESO: {
+                t_list* datos = recibir_paquete(socket);
+                uint32_t pid = *(uint32_t*) list_get(datos, 0);
+                list_destroy_and_destroy_elements(datos, free);
+                finalizar_proceso((int)pid);
                 break;
             }
             default:
@@ -255,7 +291,9 @@ static void* hilo_cliente(void* arg) {
         case MEMSTICK:
             // manejar_memory_stick envía su propio OK tras registrarse
             manejar_memory_stick(args->socket, args->tamanio);
-            break;
+            // no cerramos el socket: leer_de_memoria/escribir_en_memoria lo siguen usando
+            free(args);
+            return NULL;
         case KS: {
             int ok = 1;
             send(args->socket, &ok, sizeof(int), 0);
@@ -327,6 +365,28 @@ t_memory_stick_info* encontrar_memory_stick(uint32_t dir_fisica, uint32_t* dir_l
     return NULL;
 }
 
+// Se llama cuando un recv/send contra un Memory Stick falla (desconexión).
+// Lo saca de la lista y avisa BSOD al scheduler.
+void reportar_corrupcion_memoria(t_memory_stick_info* memStick) {
+    log_error(logger, "## Memory Stick (dir. inicio %d) desconectado: CORRUPCION DE MEMORIA",
+              memStick->dir_inicio);
+
+    pthread_mutex_lock(&mutex_ms);
+    for (int i = 0; i < list_size(memory_sticks); i++) {
+        if (list_get(memory_sticks, i) == memStick) {
+            list_remove(memory_sticks, i);
+            break;
+        }
+    }
+    memoria_total -= memStick->tamanio;
+    pthread_mutex_unlock(&mutex_ms);
+
+    if (socket_scheduler != -1) {
+        int cod_op = CORRUPCION_MEMORIA;
+        send(socket_scheduler, &cod_op, sizeof(int), 0);
+    }
+}
+
 // Lee (tamanio) bytes desde la dirección física global
 // Si el rango cruza dos memSticks, hace dos pedidos distintos y concatena los resultados.
 void* leer_de_memoria(uint32_t dir_fisica, uint32_t tamanio) {
@@ -352,9 +412,15 @@ void* leer_de_memoria(uint32_t dir_fisica, uint32_t tamanio) {
         send(memStick->socket, &cod_op,    sizeof(int),      0);
         send(memStick->socket, &dir_local, sizeof(uint32_t), 0);
         send(memStick->socket, &a_leer,    sizeof(uint32_t), 0);
-        recv(memStick->socket, resultado + leidos, a_leer, MSG_WAITALL);
+        int recibidos = recv(memStick->socket, resultado + leidos, a_leer, MSG_WAITALL);
 
         pthread_mutex_unlock(&memStick->mutex);
+
+        if (recibidos <= 0) {
+            reportar_corrupcion_memoria(memStick);
+            free(resultado);
+            return NULL;
+        }
 
         leidos += a_leer;
     }
@@ -385,9 +451,14 @@ void escribir_en_memoria(uint32_t dir_fisica, void* bytes, uint32_t tamanio) {
         send(memStick->socket, bytes + escritos, a_escribir,  0);
 
         int ok;
-        recv(memStick->socket, &ok, sizeof(int), MSG_WAITALL);
+        int recibidos = recv(memStick->socket, &ok, sizeof(int), MSG_WAITALL);
 
         pthread_mutex_unlock(&memStick->mutex);
+
+        if (recibidos <= 0) {
+            reportar_corrupcion_memoria(memStick);
+            return;
+        }
 
         escritos += a_escribir;
     }
@@ -438,34 +509,9 @@ static void manejar_memory_stick(int socket, int tamanio) {
         send(socket_scheduler, &cod_op, sizeof(int), 0);
     }
 
-    // Esperar desconexión. 
-    // El memStick no envía datos posta a KM, pero esto deja el hilo bloquedo, con espera activa hasta que pase una de 2 cosas:
-    // Mientras recv vaya devolviendo >0 (llegaron bytes, MS sigue conectado), lo dejo bloqueado y me mantengo en el loop
-    // Solo salgo cuando devuelva 0 (se apago el socket del ms) o -1 (error). Ambos casos representan corrupcion en memoria
-    int varDescartable;
-    while (recv(socket, &varDescartable, sizeof(int), MSG_WAITALL) > 0) {}
-
-    // Si llegamos acá, el Memory Stick se cayó → corrupción de memoria
-    log_error(logger, "## Memory Stick (dir. inicio %d) desconectado: CORRUPCION DE MEMORIA",
-              memStick->dir_inicio);
-
-    pthread_mutex_lock(&mutex_ms); //lo saco d la lista
-    for (int i = 0; i < list_size(memory_sticks); i++) {
-        if (list_get(memory_sticks, i) == memStick) {
-            list_remove(memory_sticks, i);
-            break;
-        }
-    }
-    memoria_total -= memStick->tamanio;// lo saco de la cant d memoria disponible q tengo
-    pthread_mutex_unlock(&mutex_ms);
-
-    pthread_mutex_destroy(&memStick->mutex); 
-    free(memStick); // y lo aniquilo
-
-    if (socket_scheduler != -1) {
-        int cod_op = CORRUPCION_MEMORIA;
-        send(socket_scheduler, &cod_op, sizeof(int), 0);
-    }
+    // No dejamos un hilo escuchando este socket: leer_de_memoria/escribir_en_memoria
+    // lo van a seguir usando para las lecturas y escrituras reales, y detectan la
+    // desconexión ellas mismas (recv <= 0) llamando a reportar_corrupcion_memoria.
 }
 
 // Loop principal: acepta conexiones de Memory Sticks, CPUs y el Kernel Scheduler.
@@ -587,6 +633,71 @@ int crear_proceso(int pid, char* path) {
     return 0;
 }
 
+// Mueve todos los segmentos activos al inicio de la memoria fisica, sin huecos entre ellos.
+// Actualiza las bases en las tablas de segmentos de todos los procesos.
+// Al terminar, lista_huecos queda como un unico hueco al final.
+void compactar_memoria() {
+    // Recolectar todos los segmentos de todos los procesos
+    typedef struct { t_proceso_km* proc; t_segmento* seg; } t_seg_ref;
+
+    int total = 0;
+    for (int i = 0; i < list_size(lista_procesos); i++) {
+        total += list_size(((t_proceso_km*)list_get(lista_procesos, i))->segmentos);
+    }
+
+    if (total == 0) return;
+
+    t_seg_ref* refs = malloc(sizeof(t_seg_ref) * total);
+    int k = 0;
+    for (int i = 0; i < list_size(lista_procesos); i++) {
+        t_proceso_km* p = list_get(lista_procesos, i);
+        for (int j = 0; j < list_size(p->segmentos); j++) {
+            refs[k].proc = p;
+            refs[k].seg  = list_get(p->segmentos, j);
+            k++;
+        }
+    }
+
+    // Ordenar por base actual (bubble sort, n es chico en un TP)
+    for (int i = 0; i < total - 1; i++) {
+        for (int j = 0; j < total - i - 1; j++) {
+            if (refs[j].seg->base > refs[j+1].seg->base) {
+                t_seg_ref tmp = refs[j];
+                refs[j] = refs[j+1];
+                refs[j+1] = tmp;
+            }
+        }
+    }
+
+    // Mover cada segmento hacia el inicio si no esta ya en su lugar
+    uint32_t cursor = 0;
+    for (int i = 0; i < total; i++) {
+        t_segmento* seg = refs[i].seg;
+        if (seg->base != cursor) {
+            void* datos = leer_de_memoria(seg->base, seg->limite);
+            if (datos != NULL) {
+                escribir_en_memoria(cursor, datos, seg->limite);
+                free(datos);
+            }
+            log_info(logger, "## Compactacion: segmento %d del PID %d movido de %d a %d",
+                     seg->id_segmento, refs[i].proc->pid, seg->base, cursor);
+            seg->base = cursor;
+        }
+        cursor += seg->limite;
+    }
+    free(refs);
+
+    // Reemplazar lista_huecos por un unico hueco al final
+    list_destroy_and_destroy_elements(lista_huecos, free);
+    lista_huecos = list_create();
+    if (cursor < memoria_total) {
+        t_hueco* hueco = malloc(sizeof(t_hueco));
+        hueco->base   = cursor;
+        hueco->limite = memoria_total - cursor;
+        list_add(lista_huecos, hueco);
+    }
+}
+
 int crear_segmento(int pid, int id_seg, uint32_t tamano) {
     t_hueco* hueco = encontrar_hueco(tamano);
 
@@ -615,11 +726,18 @@ int crear_segmento(int pid, int id_seg, uint32_t tamano) {
             free(hueco);
         }
 
-        log_info(logger, "## PID: %d - Segmento %d creado en base %d, tamaño %d", pid, id_seg, nuevo_segmento->base, tamano);
+        log_info(logger, "## PID: %d - Segmento Creado %d - Tamaño: %d", pid, id_seg, tamano);
         return 0;
     } else {
-        // Lógica de compactación o error por falta de espacio 
-        return -1; 
+        // Sin hueco contiguo suficiente: verificar si hay espacio total para compactar
+        uint32_t libre_total = 0;
+        for (int i = 0; i < list_size(lista_huecos); i++) {
+            libre_total += ((t_hueco*)list_get(lista_huecos, i))->limite;
+        }
+        if (libre_total >= tamano) {
+            return -2; // hay espacio pero fragmentado → compactar
+        }
+        return -1; // sin memoria suficiente
     }
 }
 
@@ -666,7 +784,7 @@ void eliminar_segmento(int pid, int id_seg) {
 
     free(segmento_a_eliminar);
 
-    log_info(logger, "PID: %d - Segmento %d eliminado. Espacio liberado (Base: %d, Tamaño: %d)",
+    log_info(logger, "## PID: %d - Segmento %d eliminado. Espacio liberado (Base: %d, Tamaño: %d)",
              pid, id_seg, nuevo_hueco->base, nuevo_hueco->limite);
 }
 

@@ -20,6 +20,7 @@ int socket_kmemory;
 
 t_info_ms lista_ms[MAX_MS];
 int num_ms = 0;
+int cpu_pid_actual = -1; // PID del proceso en ejecucion (para logs de lectura/escritura)
 
 char* puerto_kinterrupt;
 int socket_interrupt;
@@ -139,7 +140,9 @@ void leer_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* dest) {
         send(lista_ms[i + 1].socket, &tam2, sizeof(uint32_t), 0);
         recv(lista_ms[i + 1].socket, (char*)dest + tam1, tam2, MSG_WAITALL);
     }
-    log_info(logger, "## Lectura de %d bytes desde dirección física %d", tam, dir_fisica);
+    uint32_t valor_log = 0;
+    memcpy(&valor_log, dest, tam < sizeof(uint32_t) ? tam : sizeof(uint32_t));
+    log_info(logger, "PID: %d - Acción: LEER - Dirección Física: %d - Valor: %u", cpu_pid_actual, dir_fisica, valor_log);
 }
 
 void escribir_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* src) {
@@ -177,7 +180,9 @@ void escribir_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* src) {
         send(lista_ms[i + 1].socket, (char*)src + tam1, tam2, 0);
         recv(lista_ms[i + 1].socket, &ok, sizeof(int), MSG_WAITALL);
     }
-    log_info(logger, "## Escritura de %d bytes en dirección física %d", tam, dir_fisica);
+    uint32_t valor_log = 0;
+    memcpy(&valor_log, src, tam < sizeof(uint32_t) ? tam : sizeof(uint32_t));
+    log_info(logger, "PID: %d - Acción: ESCRIBIR - Dirección Física: %d - Valor: %u", cpu_pid_actual, dir_fisica, valor_log);
 }
 
 void conectar_memory_sticks(t_modulo mi_credencial) {
@@ -238,7 +243,8 @@ void ciclo_cpu(void) {
 
         // recibir el PID
         t_list* lista_completa = recibir_paquete(socket_kscheduler);
-        int pid = *(int*)list_get(lista_completa, 0); 
+        int pid = *(int*)list_get(lista_completa, 0);
+        cpu_pid_actual = pid;
         list_destroy_and_destroy_elements(lista_completa, free);
 
         // pedir contexto a KM
