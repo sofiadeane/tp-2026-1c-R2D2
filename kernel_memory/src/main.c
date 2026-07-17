@@ -92,10 +92,11 @@ static void manejar_kernel_scheduler(int socket) {
                 break;
             }
             case SUSPENDER_PROCESO: {
-                int pid;
-                recv(socket, &pid, sizeof(int), MSG_WAITALL);
+                t_list* datos = recibir_paquete(socket);
+                uint32_t pid = *(uint32_t*) list_get(datos, 0);
+                list_destroy_and_destroy_elements(datos, free);
 
-                suspender_proceso(pid);
+                suspender_proceso((int)pid);
 
                 int cod_resp = PROCESO_SUSPENDIDO;
                 send(socket, &cod_resp, sizeof(int), 0);
@@ -103,14 +104,37 @@ static void manejar_kernel_scheduler(int socket) {
                 break;
             }
             case DESSUSPENDER_PROCESO: {
-                int pid;
-                recv(socket, &pid, sizeof(int), MSG_WAITALL);
+                t_list* datos = recibir_paquete(socket);
+                uint32_t pid = *(uint32_t*) list_get(datos, 0);
+                list_destroy_and_destroy_elements(datos, free);
 
-                int resultado = desuspender_proceso(pid);
+                int resultado = desuspender_proceso((int)pid);
 
-                // Si fue exitoso mandamos PROCESO_DESSUSPENDIDO, sino un codigo de error (-1)
-                int cod_resp = (resultado == 0) ? PROCESO_DESSUSPENDIDO : -1;
-                
+                if (resultado == -2) {
+                    // Hay espacio pero fragmentado: mismo protocolo de compactacion que CREAR_SEGMENTO
+                    log_info(logger, "## Inicio de compactación");
+
+                    int cod = INICIAR_COMPACTACION;
+                    send(socket, &cod, sizeof(int), 0);
+
+                    int confirmacion;
+                    recv(socket, &confirmacion, sizeof(int), MSG_WAITALL);
+
+                    compactar_memoria();
+                    usleep(compaction_delay * 1000);
+
+                    log_info(logger, "## Fin de compactación");
+
+                    int fin = FIN_COMPACTACION;
+                    send(socket, &fin, sizeof(int), 0);
+
+                    resultado = desuspender_proceso((int)pid);
+                }
+
+                // Si fue exitoso mandamos PROCESO_DESSUSPENDIDO, sino un codigo de error
+                // (DESSUSPENSION_FALLIDA, nunca -1: ese valor lo usa recibir_operacion para "se cayo la conexion")
+                int cod_resp = (resultado == 0) ? PROCESO_DESSUSPENDIDO : DESSUSPENSION_FALLIDA;
+
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &pid, sizeof(int), 0);
                 break;
@@ -1012,6 +1036,17 @@ int desuspender_proceso(int pid) {
 
         t_hueco* hueco = encontrar_hueco(suspendido->tamanio);
         if (hueco == NULL) {
+            // Puede que el espacio libre alcance pero este fragmentado en varios huecos
+            // chicos (lista_huecos no fusiona huecos adyacentes al liberarse). En ese
+            // caso avisamos al llamador para que compacte y reintente, en vez de dejar
+            // al proceso suspendido para siempre pudiendo caber.
+            uint32_t libre_total = 0;
+            for (int i = 0; i < list_size(lista_huecos); i++) {
+                libre_total += ((t_hueco*)list_get(lista_huecos, i))->limite;
+            }
+            if (libre_total >= suspendido->tamanio) {
+                return -2; // hay espacio pero fragmentado -> compactar y reintentar
+            }
             log_warning(logger, "No hay espacio para des-suspender el segmento %d del PID %d, se deja suspendido",
                         suspendido->id_segmento, pid);
             return -1;
