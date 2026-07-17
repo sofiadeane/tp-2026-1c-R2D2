@@ -105,7 +105,4 @@ t_memory_stick_info* encontrar_memory_stick(uint32_t dir_fisica, uint32_t* dir_l
 void* leer_de_memoria(uint32_t dir_fisica, uint32_t tamanio);
 void escribir_en_memoria(uint32_t dir_fisica, void* bytes, uint32_t tamanio);
 
-// Traduccion de direccion logica de un PID a direccion fisica (para STDIN/STDOUT)
-bool traducir_direccion(int pid, uint32_t dir_logica, uint32_t tamanio, uint32_t* dir_fisica);
-
 #endif

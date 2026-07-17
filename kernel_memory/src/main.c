@@ -93,31 +93,120 @@ void obtener_config() {
 
 
 
-// Traduce (pid, dir_logica) a direccion fisica, con el mismo esquema que usa
-// la MMU de la CPU: numero de segmento = dir_logica / SEGMENT_MAX_SIZE (el
-// id_segmento que el proceso eligio al pedir el MEM_ALLOC). Devuelve false si
-// el segmento no existe o si el pedido se pasa del limite del segmento.
-bool traducir_direccion(int pid, uint32_t dir_logica, uint32_t tamanio, uint32_t* dir_fisica) {
+// Un pedido de LEER_MEMORIA/ESCRIBIR_MEMORIA (STDIN/STDOUT) puede llegar
+// mientras el segmento en cuestion esta suspendido en SWAP: por ejemplo, un
+// STDIN que tarda tanto en completarse que SUSPENSION_TIMEOUT ya movio al
+// proceso a SUSP_BLOCK antes de que el usuario tipeara algo. ubicar_segmento
+// resuelve (pid, dir_logica) usando el mismo esquema que la MMU de la CPU
+// (numero de segmento = dir_logica / SEGMENT_MAX_SIZE) buscando primero en los
+// segmentos activos (RAM) y despues en los suspendidos (SWAP).
+typedef enum { UBICACION_INVALIDA, UBICACION_RAM, UBICACION_SWAP } t_tipo_ubicacion;
+
+typedef struct {
+    t_tipo_ubicacion tipo;
+    uint32_t dir_fisica;                  // valido si tipo == UBICACION_RAM
+    t_segmento_suspendido* suspendido;    // valido si tipo == UBICACION_SWAP
+    uint32_t desplazamiento;              // valido si tipo == UBICACION_SWAP
+} t_ubicacion;
+
+t_ubicacion ubicar_segmento(int pid, uint32_t dir_logica, uint32_t tamanio) {
+    t_ubicacion resultado = { UBICACION_INVALIDA, 0, NULL, 0 };
+
     t_proceso_km* proceso = NULL;
     for (int i = 0; i < list_size(lista_procesos); i++) {
         t_proceso_km* p = list_get(lista_procesos, i);
         if (p->pid == pid) { proceso = p; break; }
     }
-    if (proceso == NULL) return false;
+    if (proceso == NULL) return resultado;
 
-    int num_segmento         = dir_logica / segment_max_size;
-    uint32_t desplazamiento  = dir_logica % segment_max_size;
+    int num_segmento        = dir_logica / segment_max_size;
+    uint32_t desplazamiento = dir_logica % segment_max_size;
 
-    t_segmento* segmento = NULL;
     for (int i = 0; i < list_size(proceso->segmentos); i++) {
         t_segmento* s = list_get(proceso->segmentos, i);
-        if (s->id_segmento == num_segmento) { segmento = s; break; }
+        if (s->id_segmento == num_segmento) {
+            if (desplazamiento + tamanio > s->limite) return resultado;
+            resultado.tipo       = UBICACION_RAM;
+            resultado.dir_fisica = s->base + desplazamiento;
+            return resultado;
+        }
     }
-    if (segmento == NULL) return false;
-    if (desplazamiento + tamanio > segmento->limite) return false;
 
-    *dir_fisica = segmento->base + desplazamiento;
-    return true;
+    for (int i = 0; i < list_size(proceso->segmentos_suspendidos); i++) {
+        t_segmento_suspendido* s = list_get(proceso->segmentos_suspendidos, i);
+        if (s->id_segmento == num_segmento) {
+            if (desplazamiento + tamanio > s->tamanio) return resultado;
+            resultado.tipo           = UBICACION_SWAP;
+            resultado.suspendido     = s;
+            resultado.desplazamiento = desplazamiento;
+            return resultado;
+        }
+    }
+
+    return resultado;
+}
+
+// Lee/escribe (tamanio) bytes de un segmento suspendido a partir de
+// desplazamiento, yendo directo a los bloques de SWAP (sin restaurarlo a
+// memoria principal). Como SWAP solo lee/escribe bloques completos, escribir
+// implica traer el bloque entero, pisar la parte que corresponde y volver a
+// mandarlo (read-modify-write).
+void* leer_de_segmento_suspendido(t_segmento_suspendido* suspendido, uint32_t desplazamiento, uint32_t tamanio) {
+    void* resultado = malloc(tamanio);
+    uint32_t leidos = 0;
+
+    while (leidos < tamanio) {
+        uint32_t offset_total    = desplazamiento + leidos;
+        int indice_bloque        = offset_total / block_size_swap;
+        uint32_t offset_en_bloque = offset_total % block_size_swap;
+        uint32_t numero_bloque    = (uint32_t)(*(int*) list_get(suspendido->bloques_swap, indice_bloque));
+
+        uint32_t a_leer = minimo_entre(tamanio - leidos, (uint32_t)block_size_swap - offset_en_bloque);
+
+        int cod_op = LEER_BLOQUE_SWAP;
+        send(socket_swap, &cod_op, sizeof(int), 0);
+        send(socket_swap, &numero_bloque, sizeof(uint32_t), 0);
+        void* bloque = malloc(block_size_swap);
+        recv(socket_swap, bloque, block_size_swap, MSG_WAITALL);
+
+        memcpy((char*)resultado + leidos, (char*)bloque + offset_en_bloque, a_leer);
+        free(bloque);
+
+        leidos += a_leer;
+    }
+    return resultado;
+}
+
+void escribir_en_segmento_suspendido(t_segmento_suspendido* suspendido, uint32_t desplazamiento, void* bytes, uint32_t tamanio) {
+    uint32_t escritos = 0;
+
+    while (escritos < tamanio) {
+        uint32_t offset_total    = desplazamiento + escritos;
+        int indice_bloque        = offset_total / block_size_swap;
+        uint32_t offset_en_bloque = offset_total % block_size_swap;
+        uint32_t numero_bloque    = (uint32_t)(*(int*) list_get(suspendido->bloques_swap, indice_bloque));
+
+        uint32_t a_escribir = minimo_entre(tamanio - escritos, (uint32_t)block_size_swap - offset_en_bloque);
+
+        int cod_op = LEER_BLOQUE_SWAP;
+        send(socket_swap, &cod_op, sizeof(int), 0);
+        send(socket_swap, &numero_bloque, sizeof(uint32_t), 0);
+        void* bloque = malloc(block_size_swap);
+        recv(socket_swap, bloque, block_size_swap, MSG_WAITALL);
+
+        memcpy((char*)bloque + offset_en_bloque, (char*)bytes + escritos, a_escribir);
+
+        cod_op = ESCRIBIR_BLOQUE_SWAP;
+        send(socket_swap, &cod_op, sizeof(int), 0);
+        send(socket_swap, &numero_bloque, sizeof(uint32_t), 0);
+        send(socket_swap, bloque, block_size_swap, 0);
+        free(bloque);
+
+        int ok;
+        recv(socket_swap, &ok, sizeof(int), MSG_WAITALL);
+
+        escritos += a_escribir;
+    }
 }
 
 // Atiende las operaciones que el Kernel Scheduler envía a KM.
@@ -265,12 +354,15 @@ static void manejar_kernel_scheduler(int socket) {
                 uint32_t tam        = *(uint32_t*) list_get(datos, 2);
                 list_destroy_and_destroy_elements(datos, free);
 
-                uint32_t dir_fisica = 0;
-                int ok = traducir_direccion((int)pid, dir_logica, tam, &dir_fisica) ? 1 : 0;
+                t_ubicacion ubic = ubicar_segmento((int)pid, dir_logica, tam);
+                int ok = ubic.tipo != UBICACION_INVALIDA;
                 void* bytes = NULL;
-                if (ok) {
-                    bytes = leer_de_memoria(dir_fisica, tam);
-                    log_info(logger, "## PID: %d - Lectura - Dir. Física: %d - Tamaño: %d", pid, dir_fisica, tam);
+                if (ubic.tipo == UBICACION_RAM) {
+                    bytes = leer_de_memoria(ubic.dir_fisica, tam);
+                    log_info(logger, "## PID: %d - Lectura - Dir. Física: %d - Tamaño: %d", pid, ubic.dir_fisica, tam);
+                } else if (ubic.tipo == UBICACION_SWAP) {
+                    bytes = leer_de_segmento_suspendido(ubic.suspendido, ubic.desplazamiento, tam);
+                    log_info(logger, "## PID: %d - Lectura - Segmento suspendido en SWAP - Tamaño: %d", pid, tam);
                 } else {
                     log_error(logger, "LEER_MEMORIA: PID %d - direccion logica %u (tam %u) invalida", pid, dir_logica, tam);
                 }
@@ -296,11 +388,14 @@ static void manejar_kernel_scheduler(int socket) {
                 uint32_t tam        = *(uint32_t*) list_get(datos, 2);
                 void* bytes         = list_get(datos, 3);
 
-                uint32_t dir_fisica = 0;
-                int ok = traducir_direccion((int)pid, dir_logica, tam, &dir_fisica) ? 1 : 0;
-                if (ok) {
-                    escribir_en_memoria(dir_fisica, bytes, tam);
-                    log_info(logger, "## PID: %d - Escritura - Dir. Física: %d - Tamaño: %d", pid, dir_fisica, tam);
+                t_ubicacion ubic = ubicar_segmento((int)pid, dir_logica, tam);
+                int ok = ubic.tipo != UBICACION_INVALIDA;
+                if (ubic.tipo == UBICACION_RAM) {
+                    escribir_en_memoria(ubic.dir_fisica, bytes, tam);
+                    log_info(logger, "## PID: %d - Escritura - Dir. Física: %d - Tamaño: %d", pid, ubic.dir_fisica, tam);
+                } else if (ubic.tipo == UBICACION_SWAP) {
+                    escribir_en_segmento_suspendido(ubic.suspendido, ubic.desplazamiento, bytes, tam);
+                    log_info(logger, "## PID: %d - Escritura - Segmento suspendido en SWAP - Tamaño: %d", pid, tam);
                 } else {
                     log_error(logger, "ESCRIBIR_MEMORIA: PID %d - direccion logica %u (tam %u) invalida", pid, dir_logica, tam);
                 }
