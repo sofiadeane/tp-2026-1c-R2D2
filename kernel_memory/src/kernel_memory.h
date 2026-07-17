@@ -87,6 +87,7 @@ void atender_cliente(int socket_cliente, char* tipo_cliente);
 t_hueco* encontrar_hueco(uint32_t tamano);
 int crear_proceso(int pid, char* path);
 int crear_segmento(int pid, int id_seg, uint32_t tamano);
+void registrar_segmento_pendiente(int pid, int id_seg, uint32_t tamano);
 void eliminar_segmento(int pid, int id_seg);
 void finalizar_proceso(int pid);
 char* obtener_instruccion(int pid, uint32_t pc);

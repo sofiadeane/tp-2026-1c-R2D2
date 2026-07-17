@@ -193,6 +193,13 @@ static void manejar_kernel_scheduler(int socket) {
                     resultado = crear_segmento((int)pid, id_seg, tam);
                 }
 
+                if (resultado == -3) {
+                    // Sin memoria en todo el sistema: registrar el segmento como pendiente
+                    // para que se cree solo cuando desuspender_proceso() encuentre hueco
+                    // (KS va a mandar al proceso a SUSP_READY al recibir este resultado).
+                    registrar_segmento_pendiente((int)pid, id_seg, tam);
+                }
+
                 int cod_resp = SEGMENTO_CREADO;
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &resultado, sizeof(int), 0);
@@ -789,8 +796,31 @@ int crear_segmento(int pid, int id_seg, uint32_t tamano) {
         if (libre_total >= tamano) {
             return -2; // hay espacio pero fragmentado → compactar
         }
-        return -1; // sin memoria suficiente
+        return -3; // sin memoria suficiente en todo el sistema (ni compactando entra)
     }
+}
+
+// Registra el segmento que no se pudo crear por falta de memoria como "pendiente":
+// una entrada mas en segmentos_suspendidos, igual que un segmento real movido a SWAP,
+// pero sin bloques que restaurar (nunca llego a existir en ningun lado). De este modo
+// desuspender_proceso() lo crea con la misma logica de siempre en cuanto haya hueco,
+// sin necesitar codigo aparte.
+void registrar_segmento_pendiente(int pid, int id_seg, uint32_t tamano) {
+    t_proceso_km* proceso = NULL;
+    for (int i = 0; i < list_size(lista_procesos); i++) {
+        t_proceso_km* p = list_get(lista_procesos, i);
+        if (p->pid == pid) { proceso = p; break; }
+    }
+    if (proceso == NULL) {
+        log_error(logger, "registrar_segmento_pendiente: PID %d no encontrado", pid);
+        return;
+    }
+
+    t_segmento_suspendido* pendiente = malloc(sizeof(t_segmento_suspendido));
+    pendiente->id_segmento = id_seg;
+    pendiente->tamanio     = tamano;
+    pendiente->bloques_swap = list_create();
+    list_add(proceso->segmentos_suspendidos, pendiente);
 }
 
 void eliminar_segmento(int pid, int id_seg) {

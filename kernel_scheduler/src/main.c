@@ -1324,10 +1324,24 @@ void manejar_op_cpu(int socket, int op_code) {
 
             if (resultado == 0) {
                 log_info(logger, "[PID: %d] Segmento %d creado", pid, id_seg);
+                devolver_proceso_a_cpu(socket, pid);
+            } else if (resultado == -3) {
+                // Sin memoria en todo el sistema: KM ya registro el segmento como
+                // pendiente. El proceso pasa a SUSP_READY y se reintenta (vía
+                // intentar_desuspender_procesos) cuando algo libere memoria.
+                log_info(logger, "[PID: %d] Sin memoria para el segmento %d, pasa a SUSP_READY", pid, id_seg);
+                liberar_cpu_por_socket(socket);
+                t_pcb* pcb_sin_memoria = buscar_pcb_por_pid(pid);
+                if (pcb_sin_memoria != NULL) {
+                    pcb_sin_memoria->estado = SUSP_READY;
+                    pthread_mutex_lock(&mutex_susp_ready);
+                    queue_push(cola_susp_ready, pcb_sin_memoria);
+                    pthread_mutex_unlock(&mutex_susp_ready);
+                }
             } else {
                 log_error(logger, "[PID: %d] No se pudo crear el segmento %d", pid, id_seg);
+                devolver_proceso_a_cpu(socket, pid);
             }
-            devolver_proceso_a_cpu(socket, pid);
 
         } else if (strcmp(syscall, "MEM_FREE") == 0) {
             int id_seg = *(int*) list_get(datos, 2);
