@@ -1,5 +1,16 @@
 #include <utils/hello.h>
 #include "kernel_memory.h"
+#include <time.h>
+
+// usleep() puede retornar antes de lo pedido si al hilo le llega una señal (EINTR)
+// mientras espera. Sin reintentar, la compactacion podria "durar" menos de
+// COMPACTION_DELAY, dejando pasar menos tiempo del configurado antes de avisar FIN_COMPACTACION.
+static void usleep_ei(useconds_t usec) {
+    struct timespec ts;
+    ts.tv_sec  = usec / 1000000;
+    ts.tv_nsec = (usec % 1000000) * 1000;
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) continue;
+}
 
 t_config* config;
 t_log* logger;
@@ -129,7 +140,7 @@ static void manejar_kernel_scheduler(int socket) {
                     recv(socket, &confirmacion, sizeof(int), MSG_WAITALL);
 
                     compactar_memoria();
-                    usleep(compaction_delay * 1000);
+                    usleep_ei(compaction_delay * 1000);
 
                     log_info(logger, "## Fin de compactación");
 
@@ -171,7 +182,7 @@ static void manejar_kernel_scheduler(int socket) {
 
                     // Mover todos los segmentos al inicio de la memoria fisica
                     compactar_memoria();
-                    usleep(compaction_delay * 1000);
+                    usleep_ei(compaction_delay * 1000);
 
                     log_info(logger, "## Fin de compactación");
 

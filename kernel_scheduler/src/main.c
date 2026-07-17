@@ -5,7 +5,27 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <commons/collections/dictionary.h>
-#include <time.h> 
+#include <time.h>
+#include <errno.h>
+
+// sem_wait()/usleep() pueden retornar antes de lo esperado si al hilo le llega una señal
+// mientras esperan (EINTR) - algo real en un programa con tantos hilos como este (cada
+// conexion, cada monitor de suspension, etc. es su propio hilo). Sin reintentar en ese
+// caso, un hilo puede creer que paso el timeout completo cuando en realidad se lo
+// interrumpieron a mitad de camino (ej: hilo_monitor_suspension disparando la suspension
+// antes de que pase SUSPENSION_TIMEOUT), o liberar un mutex de pedido a KM antes de que
+// la respuesta real haya llegado (rompiendo el protocolo request/response y
+// desincronizando el socket). Por eso todo sem_wait/usleep de espera real pasa por estos.
+static void sem_wait_ei(sem_t* sem) {
+    while (sem_wait(sem) == -1 && errno == EINTR) continue;
+}
+
+static void usleep_ei(useconds_t usec) {
+    struct timespec ts;
+    ts.tv_sec  = usec / 1000000;
+    ts.tv_nsec = (usec % 1000000) * 1000;
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) continue;
+}
 
 extern t_list* cpus_conectadas;
 extern pthread_mutex_t mutex_cpus;
@@ -374,8 +394,8 @@ void* hilo_escucha_memoria(void* arg) {
 
 void* hilo_planificador_largo_plazo(void* arg) {
     while(1) {
-        sem_wait(&sem_procesos_en_new);
-        sem_wait(&sem_grado_multiprogramacion);
+        sem_wait_ei(&sem_procesos_en_new);
+        sem_wait_ei(&sem_grado_multiprogramacion);
 
         pthread_mutex_lock(&mutex_new);
         t_pcb* pcb = queue_pop(cola_new);
@@ -399,8 +419,8 @@ void* hilo_planificador_corto_plazo(void* arg) {
         }
         pthread_mutex_unlock(&mutex_compactando);
 
-        sem_wait(&sem_procesos_en_ready_global);
-        sem_wait(&sem_cpus_libres);
+        sem_wait_ei(&sem_procesos_en_ready_global);
+        sem_wait_ei(&sem_cpus_libres);
 
         t_pcb* pcb_a_ejecutar = NULL;
         
@@ -568,7 +588,7 @@ void crear_nuevo_proceso(char* path, int prioridad) {
 
 void* controlador_quantum(void* arg) {
     t_quantum_args* args = (t_quantum_args*)arg;
-    usleep(rr_quantum * 1000);
+    usleep_ei(rr_quantum * 1000);
     if (proceso_sigue_en_ejecucion(args->pid)) {
         log_info(logger, "[PID: %d] - Desalojado por fin de quantum", args->pid);
         enviar_interrupcion(args->cpu_socket);
@@ -745,7 +765,7 @@ void* hilo_monitor_suspension(void* arg) {
     int generacion_bloqueo = args->generacion_bloqueo;
     free(args);
 
-    usleep(suspension_timeout * 1000);
+    usleep_ei(suspension_timeout * 1000);
 
     t_pcb* pcb = buscar_pcb_por_pid(pid);
     if (pcb == NULL) return NULL;
@@ -762,7 +782,7 @@ void* hilo_monitor_suspension(void* arg) {
         enviar_paquete(pedido, socket_kernel_memory);
         eliminar_paquete(pedido);
 
-        sem_wait(&sem_resultado_susp);
+        sem_wait_ei(&sem_resultado_susp);
         int resp_cod = resultado_susp_cod;
         pthread_mutex_unlock(&mutex_pedido_km);
 
@@ -818,7 +838,7 @@ void intentar_desuspender_procesos() {
     enviar_paquete(pedido, socket_kernel_memory);
     eliminar_paquete(pedido);
 
-    sem_wait(&sem_resultado_susp);
+    sem_wait_ei(&sem_resultado_susp);
     int resp_cod = resultado_susp_cod;
     pthread_mutex_unlock(&mutex_pedido_km);
 
@@ -951,7 +971,7 @@ void* hilo_escucha_io(void* arg) {
     t_io_modulo* mod = (t_io_modulo*)arg;
 
     while (1) {
-        sem_wait(&mod->semaforo);  
+        sem_wait_ei(&mod->semaforo);
 
         pthread_mutex_lock(&mod->mutex);
         t_io_pedido* pedido = queue_pop(mod->cola);
@@ -1296,7 +1316,7 @@ void manejar_op_cpu(int socket, int op_code) {
             enviar_paquete(pedido, socket_kernel_memory);
             eliminar_paquete(pedido);
 
-            sem_wait(&sem_resultado_km);
+            sem_wait_ei(&sem_resultado_km);
             int resultado = resultado_pedido_km;
 
             socket_cpu_en_mem_alloc = -1;
@@ -1320,7 +1340,7 @@ void manejar_op_cpu(int socket, int op_code) {
             enviar_paquete(pedido, socket_kernel_memory);
             eliminar_paquete(pedido);
 
-            sem_wait(&sem_resultado_km);
+            sem_wait_ei(&sem_resultado_km);
             pthread_mutex_unlock(&mutex_pedido_km);
 
             log_info(logger, "[PID: %d] Segmento %d eliminado", pid, id_seg);
