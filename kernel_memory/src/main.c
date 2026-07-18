@@ -50,7 +50,13 @@ void compactar_memoria(); // forward declaration (definida mas abajo)
 
 int main(int argc, char* argv[]) {
     saludar("kernel_memory");
-    obtener_config();
+
+    if (argc < 2) {
+        printf("Uso: %s [Archivo Config]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    obtener_config(argv[1]);
 
     logger = log_create("kernel_memory.log", "KERNEL_MEMORY", true, log_level);
     if (!logger) {
@@ -76,8 +82,8 @@ int main(int argc, char* argv[]) {
     return 0;
 }
 
-void obtener_config() {
-    config = config_create("kernel_memory.config");
+void obtener_config(char* config_path) {
+    config = config_create(config_path);
     if (!config) {
         printf("Error al cargar la configuracion\n");
         exit(1);

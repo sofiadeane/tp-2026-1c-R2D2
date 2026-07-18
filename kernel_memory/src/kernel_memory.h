@@ -78,7 +78,7 @@ extern t_list* lista_bloques_swap_libres;
 extern bool bloques_swap_inicializados;
 
 // Configuración
-void obtener_config();
+void obtener_config(char* config_path);
 
 // Loop que acepta conexiones de CPU, Kernel Scheduler y Memory Sticks
 void aceptar_clientes_km(int socket_servidor);
