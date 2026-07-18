@@ -8,14 +8,11 @@
 #include <time.h>
 #include <errno.h>
 
-// sem_wait()/usleep() pueden retornar antes de lo esperado si al hilo le llega una señal
-// mientras esperan (EINTR) - algo real en un programa con tantos hilos como este (cada
-// conexion, cada monitor de suspension, etc. es su propio hilo). Sin reintentar en ese
-// caso, un hilo puede creer que paso el timeout completo cuando en realidad se lo
-// interrumpieron a mitad de camino (ej: hilo_monitor_suspension disparando la suspension
-// antes de que pase SUSPENSION_TIMEOUT), o liberar un mutex de pedido a KM antes de que
-// la respuesta real haya llegado (rompiendo el protocolo request/response y
-// desincronizando el socket). Por eso todo sem_wait/usleep de espera real pasa por estos.
+// tanto sem_wait() como usleep() pueden retornar antes de lo esperado si al hilo le llega una señal
+// mientras esperan (un EINTR). Si no se reintenta en ese caso, un hilo puede creer que ya paso el 
+// timeout completo cuando en realidad se lo interrumpieron a mitad de camino Esto a veces estaba
+// liberando un mutex de pedido a KM antes de que la respuesta real haya llegado (rompiendo todo y trayendo 
+// basura/desincronizando el socket). Por eso todo sem_wait/usleep de espera real va a pasar por esto:
 static void sem_wait_ei(sem_t* sem) {
     while (sem_wait(sem) == -1 && errno == EINTR) continue;
 }
@@ -63,15 +60,15 @@ sem_t sem_resultado_km;
 int resultado_pedido_km;
 
 // Resultado de SUSPENDER_PROCESO/DESSUSPENDER_PROCESO. Comparte mutex_pedido_km con
-// lo de arriba (solo un pedido sincronico a KM en vuelo a la vez), pero necesita su
-// propio semaforo: hilo_escucha_memoria es el unico que lee de socket_kernel_memory,
+// lo de arriba (solo hago d a 1 pedido sincronico a KM), pero necesita su propio semaforo: 
+// hilo_escucha_memoria es el unico que lee de socket_kernel_memory,
 // asi que quien pidio la suspension nunca debe hacer recv() directo sobre ese socket.
 sem_t sem_resultado_susp;
 int resultado_susp_cod;
 
 // Resultado de LEER_MEMORIA (STDOUT). Necesita su propio canal porque, a diferencia
 // de SEGMENTO_CREADO/ELIMINADO/ESCRIBIR_MEMORIA, la respuesta trae un buffer de
-// tamaño variable ademas del ok. Comparte mutex_pedido_km (un solo pedido en vuelo).
+// tamaño variable ademas del ok. Comparte mutex_pedido_km tmbn.
 sem_t sem_resultado_lectura_mem;
 int resultado_lectura_mem_ok;
 void* resultado_lectura_mem_bytes;
@@ -97,7 +94,7 @@ bool compactando = false;
 pthread_mutex_t mutex_compactando = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t cond_compactacion_lista = PTHREAD_COND_INITIALIZER;
 
-// Socket de la CPU que disparó el MEM_ALLOC que requirió compactacion.
+// Socket de la CPU que disparó el MEM_ALLOC que triggereó compactacion.
 // Esa CPU ya no está ejecutando instrucciones (está bloqueada esperando
 // la respuesta del SYSCALL), asi que no hay que mandarle interrupcion.
 int socket_cpu_en_mem_alloc = -1;
