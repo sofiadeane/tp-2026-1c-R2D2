@@ -117,14 +117,12 @@ void registrar_fin_proceso(uint32_t pid, const char* motivo) {
     list_add(lista_procesos_finalizados, info);
 
     int n = list_size(lista_procesos_finalizados);
-    log_info(logger, "");
     log_info(logger, "=== Procesos finalizados (total: %d ) ===", n);
     for (int i = 0; i < n; i++) {
         t_info_finalizado* f = list_get(lista_procesos_finalizados, i);
         log_info(logger, "  [%d] [PID: %d] - Finalizado con motivo: %s", i + 1, f->pid, f->motivo);
     }
     log_info(logger, "=======================================");
-    log_info(logger, "");
 
     pthread_mutex_unlock(&mutex_lista_finalizados);
 }

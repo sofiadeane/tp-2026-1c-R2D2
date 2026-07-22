@@ -853,6 +853,10 @@ void aceptar_clientes_km(int socket_servidor) {
 t_hueco* encontrar_hueco(uint32_t tamano) {
     t_hueco* hueco_elegido = NULL;
 
+    if (strcmp(allocation_strategy, "WORST") == 0) {
+        ordenar_huecos_por_tamano_descendente();
+    }
+
     for (int i = 0; i < list_size(lista_huecos); i++) {
         t_hueco* hueco_actual = list_get(lista_huecos, i);
 
@@ -921,8 +925,8 @@ int crear_proceso(int pid, char* path) {
 // Mueve todos los segmentos activos al inicio de la memoria fisica, sin huecos entre ellos.
 // Actualiza las bases en las tablas de segmentos de todos los procesos.
 // Al terminar, lista_huecos queda como un unico hueco al final.
+
 void compactar_memoria() {
-    // Recolectar todos los segmentos de todos los procesos
     typedef struct { t_proceso_km* proc; t_segmento* seg; } t_seg_ref;
 
     int total = 0;
@@ -930,7 +934,15 @@ void compactar_memoria() {
         total += list_size(((t_proceso_km*)list_get(lista_procesos, i))->segmentos);
     }
 
-    if (total == 0) return;
+    if (total == 0) {
+        list_destroy_and_destroy_elements(lista_huecos, free);
+        lista_huecos = list_create();
+        t_hueco* hueco = malloc(sizeof(t_hueco));
+        hueco->base = 0;
+        hueco->limite = memoria_total;
+        list_add(lista_huecos, hueco);
+        return;
+    }
 
     t_seg_ref* refs = malloc(sizeof(t_seg_ref) * total);
     int k = 0;
@@ -938,15 +950,16 @@ void compactar_memoria() {
         t_proceso_km* p = list_get(lista_procesos, i);
         for (int j = 0; j < list_size(p->segmentos); j++) {
             refs[k].proc = p;
-            refs[k].seg  = list_get(p->segmentos, j);
+            refs[k].seg = list_get(p->segmentos, j);
             k++;
         }
     }
 
-    // Ordenar por base actual (bubble sort, n es chico en un TP)
     for (int i = 0; i < total - 1; i++) {
         for (int j = 0; j < total - i - 1; j++) {
-            if (refs[j].seg->base > refs[j+1].seg->base) {
+            if (refs[j].proc->pid > refs[j+1].proc->pid ||
+                (refs[j].proc->pid == refs[j+1].proc->pid && 
+                 refs[j].seg->id_segmento > refs[j+1].seg->id_segmento)) {
                 t_seg_ref tmp = refs[j];
                 refs[j] = refs[j+1];
                 refs[j+1] = tmp;
@@ -954,33 +967,144 @@ void compactar_memoria() {
         }
     }
 
-    // Mover cada segmento hacia el inicio si no esta ya en su lugar
-    uint32_t cursor = 0;
-    for (int i = 0; i < total; i++) {
-        t_segmento* seg = refs[i].seg;
-        if (seg->base != cursor) {
-            void* datos = leer_de_memoria(seg->base, seg->limite);
-            if (datos != NULL) {
-                escribir_en_memoria(cursor, datos, seg->limite);
-                free(datos);
-            }
-            log_info(logger, "## Compactacion: segmento %d del PID %d movido de %d a %d",
-                     seg->id_segmento, refs[i].proc->pid, seg->base, cursor);
-            seg->base = cursor;
-        }
-        cursor += seg->limite;
-    }
-    free(refs);
-
-    // Reemplazar lista_huecos por un unico hueco al final
     list_destroy_and_destroy_elements(lista_huecos, free);
     lista_huecos = list_create();
-    if (cursor < memoria_total) {
-        t_hueco* hueco = malloc(sizeof(t_hueco));
-        hueco->base   = cursor;
-        hueco->limite = memoria_total - cursor;
-        list_add(lista_huecos, hueco);
+
+    t_hueco* hueco_total = malloc(sizeof(t_hueco));
+    hueco_total->base = 0;
+    hueco_total->limite = memoria_total;
+    list_add(lista_huecos, hueco_total);
+
+    for (int i = 0; i < total; i++) {
+        t_segmento* seg = refs[i].seg;
+        
+        t_hueco* hueco_elegido = NULL;
+        
+        for (int j = 0; j < list_size(lista_huecos); j++) {
+            t_hueco* h = list_get(lista_huecos, j);
+            if (h->limite >= seg->limite) {
+                if (hueco_elegido == NULL) {
+                    hueco_elegido = h;
+                } else {
+                    if (strcmp(allocation_strategy, "BEST") == 0) {
+                        if (h->limite < hueco_elegido->limite) {
+                            hueco_elegido = h;
+                        }
+                    } else if (strcmp(allocation_strategy, "WORST") == 0) {
+                        if (h->limite > hueco_elegido->limite) {
+                            hueco_elegido = h;
+                        }
+                    }
+                }
+            }
+        }
+        
+        if (hueco_elegido != NULL) {
+            uint32_t nueva_base = hueco_elegido->base;
+            
+            if (seg->base != nueva_base) {
+                void* datos = leer_de_memoria(seg->base, seg->limite);
+                if (datos != NULL) {
+                    escribir_en_memoria(nueva_base, datos, seg->limite);
+                    free(datos);
+                }
+                log_info(logger, "## Compactacion: segmento %d del PID %d movido de %d a %d (%s FIT)",
+                         seg->id_segmento, refs[i].proc->pid, seg->base, nueva_base,
+                         allocation_strategy);
+                seg->base = nueva_base;
+            }
+            
+            hueco_elegido->base += seg->limite;
+            hueco_elegido->limite -= seg->limite;
+            
+            if (hueco_elegido->limite == 0) {
+                list_remove_element(lista_huecos, hueco_elegido);
+                free(hueco_elegido);
+            }
+        }
     }
+    
+    free(refs);
+    mantener_huecos_ordenados();
+}
+
+void ordenar_huecos_por_tamano_descendente() {
+    if (list_size(lista_huecos) <= 1) return;
+    
+    for (int i = 0; i < list_size(lista_huecos) - 1; i++) {
+        for (int j = i + 1; j < list_size(lista_huecos); j++) {
+            t_hueco* h1 = list_get(lista_huecos, i);
+            t_hueco* h2 = list_get(lista_huecos, j);
+            if (h1->limite < h2->limite) {
+                t_hueco* temp = h1;
+                list_replace(lista_huecos, i, h2);
+                list_replace(lista_huecos, j, temp);
+            }
+        }
+    }
+}
+
+void ordenar_huecos_por_tamano_ascendente() {
+    if (list_size(lista_huecos) <= 1) return;
+    
+    for (int i = 0; i < list_size(lista_huecos) - 1; i++) {
+        for (int j = i + 1; j < list_size(lista_huecos); j++) {
+            t_hueco* h1 = list_get(lista_huecos, i);
+            t_hueco* h2 = list_get(lista_huecos, j);
+            if (h1->limite > h2->limite) {
+                t_hueco* temp = h1;
+                list_replace(lista_huecos, i, h2);
+                list_replace(lista_huecos, j, temp);
+            }
+        }
+    }
+}
+
+void fusionar_huecos_adyacentes() {
+    if (list_size(lista_huecos) <= 1) return;
+    
+    for (int i = 0; i < list_size(lista_huecos) - 1; i++) {
+        for (int j = i + 1; j < list_size(lista_huecos); j++) {
+            t_hueco* h1 = list_get(lista_huecos, i);
+            t_hueco* h2 = list_get(lista_huecos, j);
+            if (h1->base > h2->base) {
+                t_hueco* temp = h1;
+                list_replace(lista_huecos, i, h2);
+                list_replace(lista_huecos, j, temp);
+            }
+        }
+    }
+    
+    int i = 0;
+    while (i < list_size(lista_huecos) - 1) {
+        t_hueco* actual = list_get(lista_huecos, i);
+        t_hueco* siguiente = list_get(lista_huecos, i + 1);
+        
+        if (actual->base + actual->limite >= siguiente->base) {
+            actual->limite = (siguiente->base + siguiente->limite) - actual->base;
+            list_remove(lista_huecos, i + 1);
+            free(siguiente);
+        } else {
+            i++;
+        }
+    }
+}
+
+void mantener_huecos_ordenados() {
+    fusionar_huecos_adyacentes();
+    
+    if (strcmp(allocation_strategy, "WORST") == 0) {
+        ordenar_huecos_por_tamano_descendente();
+    } else if (strcmp(allocation_strategy, "BEST") == 0) {
+        ordenar_huecos_por_tamano_ascendente();
+    }
+}
+
+
+char* obtener_nombre_estrategia() {
+    if (strcmp(allocation_strategy, "BEST") == 0) return "BEST";
+    if (strcmp(allocation_strategy, "WORST") == 0) return "WORST";
+    return "FIRST";
 }
 
 int crear_segmento(int pid, int id_seg, uint32_t tamano) {
@@ -1017,18 +1141,19 @@ int crear_segmento(int pid, int id_seg, uint32_t tamano) {
             free(hueco);
         }
 
+        mantener_huecos_ordenados();
+
         log_info(logger, "## PID: %d - Segmento Creado %d - Tamaño: %d", pid, id_seg, tamano);
         return 0;
     } else {
-        // Sin hueco contiguo suficiente: verificar si hay espacio total para compactar
         uint32_t libre_total = 0;
         for (int i = 0; i < list_size(lista_huecos); i++) {
             libre_total += ((t_hueco*)list_get(lista_huecos, i))->limite;
         }
         if (libre_total >= tamano) {
-            return -2; // hay espacio pero fragmentado → compactar
+            return -2;
         }
-        return -3; // sin memoria suficiente en todo el sistema (ni compactando entra)
+        return -3;
     }
 }
 
@@ -1093,13 +1218,15 @@ void eliminar_segmento(int pid, int id_seg) {
     t_hueco* nuevo_hueco = malloc(sizeof(t_hueco));
     nuevo_hueco->base = segmento_a_eliminar->base;
     nuevo_hueco->limite = segmento_a_eliminar->limite;
-
     list_add(lista_huecos, nuevo_hueco);
 
-    free(segmento_a_eliminar);
+    mantener_huecos_ordenados();
+
 
     log_info(logger, "## PID: %d - Segmento %d eliminado. Espacio liberado (Base: %d, Tamaño: %d)",
-             pid, id_seg, nuevo_hueco->base, nuevo_hueco->limite);
+             pid, id_seg, segmento_a_eliminar->base, segmento_a_eliminar->limite);
+    
+    free(segmento_a_eliminar);
 }
 
 void finalizar_proceso(int pid) {
@@ -1148,6 +1275,8 @@ void finalizar_proceso(int pid) {
         }
         list_destroy(proceso->segmentos_suspendidos);
     }
+
+    mantener_huecos_ordenados();
 
     free(proceso->path);
     free(proceso);
