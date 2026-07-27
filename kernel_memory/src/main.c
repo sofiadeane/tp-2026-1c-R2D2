@@ -46,6 +46,9 @@ bool bloques_swap_inicializados = false;
 
 int compaction_delay; // ms que dura la compactacion (COMPACTION_DELAY)
 
+void compactar_memoria();
+void consolidar_huecos(void); 
+
 void compactar_memoria(); // forward declaration (definida mas abajo)
 
 int main(int argc, char* argv[]) {
@@ -96,8 +99,6 @@ void obtener_config(char* config_path) {
     compaction_delay     = config_get_int_value(config, "COMPACTION_DELAY");
     segment_max_size     = config_get_int_value(config, "SEGMENT_MAX_SIZE");
 }
-
-
 
 // Un pedido de LEER_MEMORIA/ESCRIBIR_MEMORIA (STDIN/STDOUT) puede llegar
 // mientras el segmento en cuestion esta suspendido en SWAP: por ejemplo, un
@@ -742,7 +743,6 @@ void escribir_en_memoria(uint32_t dir_fisica, void* bytes, uint32_t tamanio) {
         escritos += a_escribir;
     }
 }
-
 // ----------------------- Handlers por tipo de cliente ----------------------- //
 
 // Registra un Memory Stick en la lista y queda bloqueado hasta q se desconecte.
@@ -771,6 +771,10 @@ static void manejar_memory_stick(int socket, int tamanio) {
     nuevo_hueco->base   = memStick->dir_inicio;
     nuevo_hueco->limite = memStick->tamanio;
     list_add(lista_huecos, nuevo_hueco);
+
+    // <-- AGREGADO: Unifica los Memory Sticks contiguos a medida que se conectan
+    consolidar_huecos();
+
     pthread_mutex_unlock(&mutex_ms);
 
     log_info(logger, "## Memory Stick de %d bytes Conectada", memStick->tamanio);
@@ -783,7 +787,7 @@ static void manejar_memory_stick(int socket, int tamanio) {
     int ok = 1;
     send(socket, &ok, sizeof(int), 0);
 
-    // Notificar al scheduler: "ojo q hay más memoria disponible
+    // Notificar al scheduler: "ojo q hay más memoria disponible"
     if (socket_scheduler != -1) {
         int cod_op = NUEVA_MEMORIA_DISPONIBLE;
         pthread_mutex_lock(&mutex_socket_scheduler);
@@ -847,6 +851,35 @@ void aceptar_clientes_km(int socket_servidor) {
         pthread_t hilo;
         pthread_create(&hilo, NULL, hilo_cliente, args);
         pthread_detach(hilo);
+    }
+}
+
+// <-- AGREGADO: Función para ordenar los huecos por dirección física ascendente
+bool ordenar_por_base(void* a, void* b) {
+    return ((t_hueco*)a)->base < ((t_hueco*)b)->base;
+}
+
+// <-- AGREGADO: Consolida huecos libres adyacentes y los ordena (soluciona Best y Worst Fit)
+void consolidar_huecos(void) {
+    if (list_size(lista_huecos) < 2) return;
+
+    // 1. Ordenar por dirección física ascendente (soluciona el bug del empate en Best Fit)
+    list_sort(lista_huecos, ordenar_por_base);
+
+    // 2. Unificar huecos adyacentes (soluciona la doble compactación en Worst Fit)
+    int i = 0;
+    while (i < list_size(lista_huecos) - 1) {
+        t_hueco* actual = list_get(lista_huecos, i);
+        t_hueco* siguiente = list_get(lista_huecos, i + 1);
+
+        // Si donde termina el actual empieza exactamente el siguiente:
+        if (actual->base + actual->limite == siguiente->base) {
+            actual->limite += siguiente->limite;
+            list_remove(lista_huecos, i + 1);
+            free(siguiente);
+        } else {
+            i++;
+        }
     }
 }
 
@@ -930,7 +963,18 @@ void compactar_memoria() {
         total += list_size(((t_proceso_km*)list_get(lista_procesos, i))->segmentos);
     }
 
-    if (total == 0) return;
+    // <-- CORREGIDO: Evita retornar sin unificar la lista si la memoria se vació de segmentos
+    if (total == 0) {
+        list_destroy_and_destroy_elements(lista_huecos, free);
+        lista_huecos = list_create();
+        if (memoria_total > 0) {
+            t_hueco* hueco = malloc(sizeof(t_hueco));
+            hueco->base   = 0;
+            hueco->limite = memoria_total;
+            list_add(lista_huecos, hueco);
+        }
+        return;
+    }
 
     t_seg_ref* refs = malloc(sizeof(t_seg_ref) * total);
     int k = 0;
@@ -1098,6 +1142,8 @@ void eliminar_segmento(int pid, int id_seg) {
 
     free(segmento_a_eliminar);
 
+    consolidar_huecos(); // <-- AGREGADO: Consolida y ordena al eliminar segmento
+
     log_info(logger, "## PID: %d - Segmento %d eliminado. Espacio liberado (Base: %d, Tamaño: %d)",
              pid, id_seg, nuevo_hueco->base, nuevo_hueco->limite);
 }
@@ -1151,6 +1197,8 @@ void finalizar_proceso(int pid) {
 
     free(proceso->path);
     free(proceso);
+
+    consolidar_huecos(); // <-- AGREGADO: Consolida y ordena al finalizar el proceso
 
     log_info(logger, "## PID: %d - Proceso Finalizado y estructuras liberadas", pid);
 }
@@ -1302,6 +1350,8 @@ void suspender_proceso(int pid) {
 
         free(segmento);
     }
+
+    consolidar_huecos(); // <-- AGREGADO: Consolida y ordena al suspender el proceso
 
     log_info(logger, "## PID: %d - Proceso suspendido", pid);
 }
