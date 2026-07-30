@@ -210,34 +210,47 @@ void mover_a_cola_correcta(t_pcb* pcb) {
 
 void reubicar_en_cola(t_pcb* pcb, int nueva_prioridad) {
     if (pcb == NULL) return;
+
     int prioridad_actual = pcb->prioridad;
     if (prioridad_actual == nueva_prioridad) return;
 
+    if (pcb->estado == EXEC) {
+        pcb->prioridad = nueva_prioridad;
+        return;
+    }
+
     if (pcb->estado == READY) {
         pthread_mutex_lock(&mutexes_ready[prioridad_actual]);
+
         t_queue* cola_origen = colas_ready[prioridad_actual];
         t_queue* cola_temp = queue_create();
         bool encontrado = false;
+
         while (!queue_is_empty(cola_origen)) {
             t_pcb* p = queue_pop(cola_origen);
+
             if (p->pid == pcb->pid && !encontrado) {
                 encontrado = true;
                 continue;
             }
+
             queue_push(cola_temp, p);
         }
-        while (!queue_is_empty(cola_temp)) {
+
+        while (!queue_is_empty(cola_temp))
             queue_push(cola_origen, queue_pop(cola_temp));
-        }
+
         queue_destroy(cola_temp);
         pthread_mutex_unlock(&mutexes_ready[prioridad_actual]);
     }
+
     pcb->prioridad = nueva_prioridad;
+
     if (pcb->estado == READY) {
         pthread_mutex_lock(&mutexes_ready[nueva_prioridad]);
         queue_push(colas_ready[nueva_prioridad], pcb);
         pthread_mutex_unlock(&mutexes_ready[nueva_prioridad]);
-        
+
         sem_post(&sem_procesos_en_ready_global);
         sem_post(&sem_procesos_en_ready[nueva_prioridad]);
     }
@@ -1233,8 +1246,10 @@ void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
         }
         pcb->estado = BLOCK;
         pcb->generacion_bloqueo++; // no es un bloqueo de IO: invalida cualquier monitor de suspension viejo
+
         queue_push(m->cola_bloqueados, pcb);
         pthread_mutex_unlock(&m->mutex_interno);
+        liberar_cpu_por_socket(socket_cpu);
         log_info(logger, "[PID: %d] MUTEX_LOCK '%s': ocupado por (%d), proceso pasa a BLOCK",
                  pid, nombre_mutex, m->pid_owner);
         heredar_prioridad(m, pid);
@@ -1275,6 +1290,7 @@ void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
 
     if (!queue_is_empty(m->cola_bloqueados)) {
         t_pcb* siguiente = queue_pop(m->cola_bloqueados);
+        m->libre = false;
         m->pid_owner = siguiente->pid;
         m->prioridad_original_owner = -1;
         pthread_mutex_unlock(&m->mutex_interno);
@@ -1311,7 +1327,8 @@ void devolver_proceso_a_cpu(int socket_cpu, uint32_t pid) {
     pthread_mutex_unlock(&mutex_cpus);
 
     if (cpu == NULL) return;
-
+    if (pcb->estado != EXEC)
+    return;
     enviar_pcb_a_cpu(cpu, pcb);
 }
 
