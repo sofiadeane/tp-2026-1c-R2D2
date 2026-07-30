@@ -76,7 +76,6 @@ uint32_t resultado_lectura_mem_tam;
 
 t_list* lista_modulos_io;
 pthread_mutex_t mutex_lista_io;
-char** nombres_mutexes;
 t_list* lista_mutexes;
 pthread_mutex_t mutex_lista_mutexes;
 t_list* lista_todos_pcb;
@@ -155,7 +154,6 @@ void obtener_config(char* config_path){
     log_level = log_level_from_string(config_get_string_value(config,"LOG_LEVEL"));
     ip_kernel_memory = config_get_string_value(config,"IP_KERNEL_MEMORY");
     puerto_kernel_memory = config_get_string_value(config,"PUERTO_KERNEL_MEMORY");
-    nombres_mutexes = config_get_array_value(config, "RECURSOS");
     algoritmo_planificacion = config_get_string_value(config, "PLANIFICATION_ALGORITHM");
     rr_quantum = config_get_int_value(config, "RR_QUANTUM");
     suspension_timeout = config_get_int_value(config, "SUSPENSION_TIMEOUT"); // <-- NUEVO
@@ -194,7 +192,7 @@ void inicializar_colas_ready() {
 
 void mover_a_cola_correcta(t_pcb* pcb) {
     if (pcb->prioridad >= num_colas) {
-        log_error(logger, "[PID: %d] Prioridad %d fuera de rango. Finalizando proceso.",
+        log_error(logger, "(%d) Prioridad %d fuera de rango. Finalizando proceso.",
                   pcb->pid, pcb->prioridad);
         finalizar_proceso(pcb, "PRIORIDAD_INVALIDA");
         return;
@@ -246,7 +244,7 @@ void reubicar_en_cola(t_pcb* pcb, int nueva_prioridad) {
 void agregar_a_ready(t_pcb* pcb) {
     int prioridad = pcb->prioridad;
     if (prioridad >= num_colas) {
-        log_error(logger, "[PID: %d] Prioridad %d fuera de rango. Finalizando proceso.", pcb->pid, prioridad);
+        log_error(logger, "(%d) Prioridad %d fuera de rango. Finalizando proceso.", pcb->pid, prioridad);
         finalizar_proceso(pcb, "PRIORIDAD_INVALIDA");
         return;
     }
@@ -685,7 +683,7 @@ void recibir_pcb_de_cpu(t_pcb* pcb_actualizado, op_code motivo) {
     // interrupcion es vieja: ignorarla, sino se vuelve a encolar/liberar un PCB que ya
     // fue manejado (double agregar_a_ready / doble sem_post de la CPU).
     if (motivo == INTERRUPCION && pcb_actualizado->estado != EXEC) {
-        log_info(logger, "[PID: %d] - Interrupcion ignorada: proceso ya no esta en EXEC (estado actual %d)", pcb_actualizado->pid, pcb_actualizado->estado);
+        log_info(logger, "(%d) - Interrupcion ignorada: proceso ya no esta en EXEC (estado actual %d)", pcb_actualizado->pid, pcb_actualizado->estado);
         return;
     }
 
@@ -943,19 +941,12 @@ int main(int argc, char* argv[]){
     lista_todos_pcb = list_create();
     pthread_mutex_init(&mutex_lista_todos_pcb, NULL);
 
+    // Los mutex NO se pre-crean por configuracion: segun el enunciado (y confirmado
+    // por la catedra durante la defensa) no deberian existir hasta que un proceso
+    // ejecute MUTEX_CREATE. lista_mutexes arranca vacia; crear_mutex_si_no_existe()
+    // es el unico lugar que agrega mutex, disparado por esa syscall.
     lista_mutexes = list_create();
     pthread_mutex_init(&mutex_lista_mutexes, NULL);
-    for (int i = 0; nombres_mutexes != NULL && nombres_mutexes[i] != NULL; i++) {
-        t_mutex_simulado* m = malloc(sizeof(t_mutex_simulado));
-        strncpy(m->nombre, nombres_mutexes[i], sizeof(m->nombre) - 1);
-        m->nombre[sizeof(m->nombre) - 1] = '\0';
-        m->libre           = true;
-        m->pid_owner       = 0;
-        m->cola_bloqueados = queue_create();
-        pthread_mutex_init(&m->mutex_interno, NULL);
-        list_add(lista_mutexes, m);
-        log_info(logger, "## Mutex '%s' inicializado", m->nombre);
-    }
 
     cola_new = queue_create();
     cola_susp_ready = queue_create();  // <-- NUEVO
@@ -1087,7 +1078,7 @@ void* hilo_escucha_io(void* arg) {
 
             sem_wait_ei(&sem_resultado_km);
             if (!resultado_pedido_km) {
-                log_error(logger, "[PID: %d] STDIN: no se pudo escribir en memoria (dir=%u tam=%d)",
+                log_error(logger, "(%d) STDIN: no se pudo escribir en memoria (dir=%u tam=%d)",
                           pid, dir_logica_stdin, tam_stdin);
             }
             pthread_mutex_unlock(&mutex_pedido_km);
@@ -1207,7 +1198,7 @@ void crear_mutex_si_no_existe(const char* nombre) {
 void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
     t_mutex_simulado* m = buscar_mutex(nombre_mutex);
     if (m == NULL) {
-        log_error(logger, "[PID: %d] MUTEX_LOCK: mutex '%s' no existe en config", pid, nombre_mutex);
+        log_error(logger, "(%d) MUTEX_LOCK: mutex '%s' no existe (falta MUTEX_CREATE)", pid, nombre_mutex);
         int err = -1;
         send(socket_cpu, &err, sizeof(int), 0);
         return;
@@ -1235,7 +1226,7 @@ void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
         pcb->generacion_bloqueo++; // no es un bloqueo de IO: invalida cualquier monitor de suspension viejo
         queue_push(m->cola_bloqueados, pcb);
         pthread_mutex_unlock(&m->mutex_interno);
-        log_info(logger, "[PID: %d] MUTEX_LOCK '%s': ocupado por (%d), proceso pasa a BLOCK",
+        log_info(logger, "(%d) MUTEX_LOCK '%s': ocupado por (%d), proceso pasa a BLOCK",
                  pid, nombre_mutex, m->pid_owner);
         heredar_prioridad(m, pid);
         int bloqueado = 0;
@@ -1246,7 +1237,7 @@ void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
 void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
     t_mutex_simulado* m = buscar_mutex(nombre_mutex);
     if (m == NULL) {
-        log_error(logger, "[PID: %d] MUTEX_UNLOCK: mutex '%s' no existe en config", pid, nombre_mutex);
+        log_error(logger, "(%d) MUTEX_UNLOCK: mutex '%s' no existe (falta MUTEX_CREATE)", pid, nombre_mutex);
         int err = -1;
         send(socket_cpu, &err, sizeof(int), 0);
         return;
@@ -1256,7 +1247,7 @@ void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
 
     if (m->pid_owner != pid) {
         // no debería pasar, pero lo manejamos igual
-        log_warning(logger, "[PID: %d] MUTEX_UNLOCK '%s': este proceso no lo tiene tomado (owner=%d)",
+        log_warning(logger, "(%d) MUTEX_UNLOCK '%s': este proceso no lo tiene tomado (owner=%d)",
                     pid, nombre_mutex, m->pid_owner);
         pthread_mutex_unlock(&m->mutex_interno);
         int ok = 1;
@@ -1351,7 +1342,7 @@ void manejar_op_cpu(int socket, int op_code) {
         if (strcmp(syscall, "INIT_PROC") == 0) {
             char* path = (char*) list_get(datos, 2);
             int prioridad = *(int*) list_get(datos, 3);
-            log_info(logger, "[PID: %d] Creando nuevo proceso: %s con prioridad %d", pid, path, prioridad);
+            log_info(logger, "(%d) Creando nuevo proceso: %s con prioridad %d", pid, path, prioridad);
             crear_nuevo_proceso(path, prioridad);
             devolver_proceso_a_cpu(socket, pid);
 
@@ -1368,7 +1359,7 @@ void manejar_op_cpu(int socket, int op_code) {
             t_pcb* pcb_sleep = buscar_pcb_por_pid(pid);
             bloqueado_por_irse_a_io(pcb_sleep, "SLEEP", pedido);
             liberar_cpu_por_socket(socket);
-            log_info(logger, "[PID: %d] - SLEEP %d ms: proceso bloqueado", pid, tiempo_ms);
+            log_info(logger, "(%d) - SLEEP %d ms: proceso bloqueado", pid, tiempo_ms);
 
         } else if (strcmp(syscall, "STDOUT") == 0) {
             uint32_t dir_logica = *(uint32_t*) list_get(datos, 2);
@@ -1398,14 +1389,14 @@ void manejar_op_cpu(int socket, int op_code) {
                 pedido->param_int = (int)tam;
                 pedido->param_str = bytes_leidos; // hilo_escucha_io lo libera despues de enviarlo
             } else {
-                log_error(logger, "[PID: %d] STDOUT: no se pudo leer memoria (dir=%u tam=%u)", pid, dir_logica, tam);
+                log_error(logger, "(%d) STDOUT: no se pudo leer memoria (dir=%u tam=%u)", pid, dir_logica, tam);
                 pedido->param_int = 0;
                 pedido->param_str = NULL;
             }
             t_pcb* pcb_stdout = buscar_pcb_por_pid(pid);
             bloqueado_por_irse_a_io(pcb_stdout, "STDOUT", pedido);
             liberar_cpu_por_socket(socket);
-            log_info(logger, "[PID: %d] - STDOUT dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
+            log_info(logger, "(%d) - STDOUT dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
 
         } else if (strcmp(syscall, "STDIN") == 0) {
             uint32_t dir_logica = *(uint32_t*) list_get(datos, 2);
@@ -1418,7 +1409,7 @@ void manejar_op_cpu(int socket, int op_code) {
             t_pcb* pcb_stdin = buscar_pcb_por_pid(pid);
             bloqueado_por_irse_a_io(pcb_stdin, "STDIN", pedido);
             liberar_cpu_por_socket(socket);
-            log_info(logger, "[PID: %d] - STDIN dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
+            log_info(logger, "(%d) - STDIN dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
 
         } else if (strcmp(syscall, "MEM_ALLOC") == 0) {
             int id_seg = *(int*) list_get(datos, 2);
@@ -1442,13 +1433,13 @@ void manejar_op_cpu(int socket, int op_code) {
             pthread_mutex_unlock(&mutex_pedido_km);
 
             if (resultado == 0) {
-                log_info(logger, "[PID: %d] Segmento %d creado", pid, id_seg);
+                log_info(logger, "(%d) Segmento %d creado", pid, id_seg);
                 devolver_proceso_a_cpu(socket, pid);
             } else if (resultado == -3) {
                 // Sin memoria en todo el sistema: KM ya registro el segmento como
                 // pendiente. El proceso pasa a SUSP_READY y se reintenta (vía
                 // intentar_desuspender_procesos) cuando algo libere memoria.
-                log_info(logger, "[PID: %d] Sin memoria para el segmento %d, pasa a SUSP_READY", pid, id_seg);
+                log_info(logger, "(%d) Sin memoria para el segmento %d, pasa a SUSP_READY", pid, id_seg);
                 liberar_cpu_por_socket(socket);
                 t_pcb* pcb_sin_memoria = buscar_pcb_por_pid(pid);
                 if (pcb_sin_memoria != NULL) {
@@ -1458,7 +1449,7 @@ void manejar_op_cpu(int socket, int op_code) {
                     pthread_mutex_unlock(&mutex_susp_ready);
                 }
             } else {
-                log_error(logger, "[PID: %d] No se pudo crear el segmento %d", pid, id_seg);
+                log_error(logger, "(%d) No se pudo crear el segmento %d", pid, id_seg);
                 devolver_proceso_a_cpu(socket, pid);
             }
 
@@ -1484,7 +1475,7 @@ void manejar_op_cpu(int socket, int op_code) {
             sem_wait_ei(&sem_resultado_km);
             pthread_mutex_unlock(&mutex_pedido_km);
 
-            log_info(logger, "[PID: %d] Segmento %d eliminado", pid, id_seg);
+            log_info(logger, "(%d) Segmento %d eliminado", pid, id_seg);
 
             // Disparar des-suspension al liberar memoria (puede disparar otra
             // compactacion; seguimos excluidos con el mismo socket de arriba)
@@ -1496,11 +1487,11 @@ void manejar_op_cpu(int socket, int op_code) {
         } else if (strcmp(syscall, "MUTEX_CREATE") == 0) {
             char* nombre_mutex = (char*) list_get(datos, 2);
             crear_mutex_si_no_existe(nombre_mutex);
-            log_info(logger, "[PID: %d] Mutex '%s' creado", pid, nombre_mutex);
+            log_info(logger, "(%d) Mutex '%s' creado", pid, nombre_mutex);
             // no bloquea al proceso: la CPU no espera respuesta para esta syscall
 
         } else {
-            log_warning(logger, "[PID: %d] Syscall desconocida: %s", pid, syscall);
+            log_warning(logger, "(%d) Syscall desconocida: %s", pid, syscall);
         }
 
         list_destroy_and_destroy_elements(datos, free);
@@ -1512,7 +1503,7 @@ void manejar_op_cpu(int socket, int op_code) {
 
         t_pcb* pcb = buscar_pcb_por_pid(pid);
         if (pcb == NULL) {
-            log_warning(logger, "[PID: %d] SEG_FAULT: PCB no encontrado", pid);
+            log_warning(logger, "(%d) SEG_FAULT: PCB no encontrado", pid);
             return;
         }
         recibir_pcb_de_cpu(pcb, SEG_FAULT);
@@ -1524,7 +1515,7 @@ void manejar_op_cpu(int socket, int op_code) {
 
         t_pcb* pcb = buscar_pcb_por_pid(pid);
         if (pcb == NULL) {
-            log_warning(logger, "[PID: %d] PCB no encontrado para FIN_PROCESO/INTERRUPCION", pid);
+            log_warning(logger, "(%d) PCB no encontrado para FIN_PROCESO/INTERRUPCION", pid);
             return;
         }
         recibir_pcb_de_cpu(pcb, op_code);

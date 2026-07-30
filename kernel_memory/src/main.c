@@ -67,6 +67,15 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // Un typo aca (ej. "WORSE" en vez de "WORST") no matchea ni BEST ni WORST en
+    // encontrar_hueco(), y el sistema queda corriendo en silencio con First Fit
+    // en vez del algoritmo configurado. Avisar apenas arranca en vez de que se
+    // note recien comparando resultados de una prueba de memoria.
+    if (strcmp(allocation_strategy, "BEST") != 0 && strcmp(allocation_strategy, "WORST") != 0) {
+        log_warning(logger, "ALLOCATION_STRATEGY='%s' no es 'BEST' ni 'WORST': encontrar_hueco "
+                    "va a comportarse como First Fit (primer hueco que entre)", allocation_strategy);
+    }
+
     memory_sticks  = list_create();
     lista_procesos = list_create();
     lista_huecos   = list_create();
@@ -371,7 +380,7 @@ static void manejar_kernel_scheduler(int socket) {
                     bytes = leer_de_segmento_suspendido(ubic.suspendido, ubic.desplazamiento, tam);
                     log_info(logger, "## PID: %d - Lectura - Segmento suspendido en SWAP - Tamaño: %d", pid, tam);
                 } else {
-                    log_error(logger, "LEER_MEMORIA: PID %d - direccion logica %u (tam %u) invalida", pid, dir_logica, tam);
+                    log_error(logger, "LEER_MEMORIA: PID: %d - direccion logica %u (tam %u) invalida", pid, dir_logica, tam);
                 }
 
                 t_paquete* resp = crear_paquete();
@@ -404,7 +413,7 @@ static void manejar_kernel_scheduler(int socket) {
                     escribir_en_segmento_suspendido(ubic.suspendido, ubic.desplazamiento, bytes, tam);
                     log_info(logger, "## PID: %d - Escritura - Segmento suspendido en SWAP - Tamaño: %d", pid, tam);
                 } else {
-                    log_error(logger, "ESCRIBIR_MEMORIA: PID %d - direccion logica %u (tam %u) invalida", pid, dir_logica, tam);
+                    log_error(logger, "ESCRIBIR_MEMORIA: PID: %d - direccion logica %u (tam %u) invalida", pid, dir_logica, tam);
                 }
                 list_destroy_and_destroy_elements(datos, free);
 
@@ -477,7 +486,7 @@ static void manejar_cpu_km(int socket, int cpu_id) {
                         send(socket, seg, sizeof(t_segmento), 0);
                     }
                 } else {
-                    log_error(logger, "PEDIR_CONTEXTO: No se encontro el PID %d", pid_pedido);
+                    log_error(logger, "PEDIR_CONTEXTO: No se encontro el PID: %d", pid_pedido);
                     int zero = 0;
                     send(socket, &zero, sizeof(int), 0);
                 }
@@ -497,9 +506,9 @@ static void manejar_cpu_km(int socket, int cpu_id) {
 
                 if (proc != NULL) {
                     memcpy(&(proc->contexto), ctx_cpu, sizeof(t_registros_cpu));
-                    log_debug(logger, "Contexto actualizado para PID %d", pid_guardar);
+                    log_debug(logger, "Contexto actualizado para PID: %d", pid_guardar);
                 } else {
-                    log_error(logger, "GUARDAR_CONTEXTO: No se encontro el PID %d", pid_guardar);
+                    log_error(logger, "GUARDAR_CONTEXTO: No se encontro el PID: %d", pid_guardar);
                 }
                 list_destroy_and_destroy_elements(datos_gc, free);
                 break;
@@ -1008,7 +1017,7 @@ void compactar_memoria() {
                 escribir_en_memoria(cursor, datos, seg->limite);
                 free(datos);
             }
-            log_info(logger, "## Compactacion: segmento %d del PID %d movido de %d a %d",
+            log_info(logger, "## Compactacion: segmento %d del PID: %d movido de %d a %d",
                      seg->id_segmento, refs[i].proc->pid, seg->base, cursor);
             seg->base = cursor;
         }
@@ -1029,7 +1038,7 @@ void compactar_memoria() {
 
 int crear_segmento(int pid, int id_seg, uint32_t tamano) {
     if (tamano > (uint32_t) segment_max_size) {
-        log_error(logger, "crear_segmento: PID %d - tamano %d supera SEGMENT_MAX_SIZE (%d)",
+        log_error(logger, "crear_segmento: PID: %d - tamano %d supera SEGMENT_MAX_SIZE (%d)",
                   pid, tamano, segment_max_size);
         return -1;
     }
@@ -1048,7 +1057,7 @@ int crear_segmento(int pid, int id_seg, uint32_t tamano) {
             if (p->pid == pid) { proceso = p; break; }
         }
         if (proceso == NULL) {
-            log_error(logger, "crear_segmento: PID %d no encontrado", pid);
+            log_error(logger, "crear_segmento: PID: %d no encontrado", pid);
             free(nuevo_segmento);
             return -1;
         }
@@ -1088,7 +1097,7 @@ void registrar_segmento_pendiente(int pid, int id_seg, uint32_t tamano) {
         if (p->pid == pid) { proceso = p; break; }
     }
     if (proceso == NULL) {
-        log_error(logger, "registrar_segmento_pendiente: PID %d no encontrado", pid);
+        log_error(logger, "registrar_segmento_pendiente: PID: %d no encontrado", pid);
         return;
     }
 
@@ -1111,7 +1120,7 @@ void eliminar_segmento(int pid, int id_seg) {
     }
 
     if (proceso == NULL) {
-        log_error(logger, "eliminar_segmento: No se encontro el proceso con PID %d", pid);
+        log_error(logger, "eliminar_segmento: No se encontro el proceso con PID: %d", pid);
         return; 
     }
 
@@ -1128,7 +1137,7 @@ void eliminar_segmento(int pid, int id_seg) {
     }
 
     if (segmento_a_eliminar == NULL) {
-        log_error(logger, "eliminar_segmento: No se encontro el segmento %d en el PID %d", id_seg, pid);
+        log_error(logger, "eliminar_segmento: No se encontro el segmento %d en el PID: %d", id_seg, pid);
         return;
     }
 
@@ -1162,7 +1171,7 @@ void finalizar_proceso(int pid) {
     }
 
     if (proceso == NULL) {
-        log_error(logger, "finalizar_proceso: No se encontro el proceso con PID %d", pid);
+        log_error(logger, "finalizar_proceso: No se encontro el proceso con PID: %d", pid);
         return;
     }
 
@@ -1215,7 +1224,7 @@ char* obtener_instruccion(int pid, uint32_t pc) {
     }
 
     if (proceso == NULL) {
-        log_error(logger, "obtener_instruccion: No se encontro el PID %d", pid);
+        log_error(logger, "obtener_instruccion: No se encontro el PID: %d", pid);
         return NULL;
     }
 
@@ -1387,7 +1396,7 @@ int desuspender_proceso(int pid) {
             if (libre_total >= suspendido->tamanio) {
                 return -2; // hay espacio pero fragmentado -> compactar y reintentar
             }
-            log_warning(logger, "No hay espacio para des-suspender el segmento %d del PID %d, se deja suspendido",
+            log_warning(logger, "No hay espacio para des-suspender el segmento %d del PID: %d, se deja suspendido",
                         suspendido->id_segmento, pid);
             return -1;
         }
