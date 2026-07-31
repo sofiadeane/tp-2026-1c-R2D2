@@ -62,6 +62,8 @@ int main(int argc, char* argv[]) {
         switch (cod_op) {
 
             case ESCRIBIR_BLOQUE_SWAP: {
+                int pid;
+                recv(socket_kmem, &pid, sizeof(int), MSG_WAITALL);
                 uint32_t numero_bloque;
                 recv(socket_kmem, &numero_bloque, sizeof(uint32_t), MSG_WAITALL);
 
@@ -75,11 +77,13 @@ int main(int argc, char* argv[]) {
                 int ok = 1;
                 send(socket_kmem, &ok, sizeof(int), 0);
 
-                log_info(logger, "## Escritura del bloque: %u", numero_bloque);
+                log_info(logger, "## PID: %d - Escritura del bloque: %u", pid, numero_bloque);
                 break;
             }
 
             case LEER_BLOQUE_SWAP: {
+                int pid;
+                recv(socket_kmem, &pid, sizeof(int), MSG_WAITALL);
                 uint32_t numero_bloque;
                 recv(socket_kmem, &numero_bloque, sizeof(uint32_t), MSG_WAITALL);
 
@@ -90,7 +94,7 @@ int main(int argc, char* argv[]) {
                 send(socket_kmem, contenido, block_size, 0);
                 free(contenido);
 
-                log_info(logger, "## Lectura del bloque: %u", numero_bloque);
+                log_info(logger, "## PID: %d - Lectura del bloque: %u", pid, numero_bloque);
                 break;
             }
 

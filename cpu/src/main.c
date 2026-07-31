@@ -240,10 +240,20 @@ void ciclo_cpu(void) {
 
         // pedir contexto a KM
         t_registros_cpu contexto = pedir_contexto(pid);
+        log_info(logger, "## PID: %d - volviendo: AX=%d BX=%d CX=%d DX=%d EAX=%d EBX=%d ECX=%d EDX=%d SI=%d DI=%d PC=%d",
+                 pid, contexto.ax, contexto.bx, contexto.cx, contexto.dx,
+                 contexto.eax, contexto.ebx, contexto.ecx, contexto.edx,
+                 contexto.si, contexto.di, contexto.pc);
 
         hay_interrupcion = 0;
         bool seguir_ejecutando = true;
         bool guardar_al_salir = true;
+        // Si el proceso ya se va por su propia syscall (SLEEP, MEM_ALLOC, EXIT, etc)
+        // no hay que avisarle ademas al kernel que hubo una INTERRUPCION, aunque haya
+        // llegado justo en ese momento. Si lo hacemos, el kernel piensa que este PID
+        // quedo libre de nuevo y lo manda a OTRA cpu, mientras esta todavia esta
+        // esperando la respuesta de la syscall original -> mismo PID corriendo en 2 CPUs.
+        bool desalojado_por_syscall = false;
         while (seguir_ejecutando) {
         char* instruccion = fetch(pid, contexto.pc);
         if (instruccion == NULL) {
@@ -292,6 +302,7 @@ void ciclo_cpu(void) {
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
             seguir_ejecutando = false;
+            desalojado_por_syscall = true;
 
         } else if (strcmp(partes[0], "STDIN") == 0) {
             uint32_t dir_logica = leer_reg(&contexto, partes[1]);
@@ -305,6 +316,7 @@ void ciclo_cpu(void) {
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
             seguir_ejecutando = false;
+            desalojado_por_syscall = true;
 
         } else if (strcmp(partes[0], "STDOUT") == 0) {
             uint32_t dir_logica = leer_reg(&contexto, partes[1]);
@@ -318,6 +330,7 @@ void ciclo_cpu(void) {
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
             seguir_ejecutando = false;
+            desalojado_por_syscall = true;
 
         } else if (strcmp(partes[0], "MUTEX_CREATE") == 0) {
             int len = strlen(partes[1]) + 1;
@@ -340,7 +353,10 @@ void ciclo_cpu(void) {
             eliminar_paquete(p);
             int respuesta_lock = 0;
             recv(socket_kscheduler, &respuesta_lock, sizeof(int), 0);
-            if (respuesta_lock != 1) seguir_ejecutando = false; // bloqueado
+            if (respuesta_lock != 1) { // bloqueado
+                seguir_ejecutando = false;
+                desalojado_por_syscall = true;
+            }
 
         } else if (strcmp(partes[0], "MUTEX_UNLOCK") == 0) {
             int len = strlen(partes[1]) + 1;
@@ -366,6 +382,7 @@ void ciclo_cpu(void) {
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
             seguir_ejecutando = false;
+            desalojado_por_syscall = true;
 
         } else if (strcmp(partes[0], "MEM_FREE") == 0) {
             int id_seg = atoi(partes[1]);
@@ -377,6 +394,7 @@ void ciclo_cpu(void) {
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
             seguir_ejecutando = false;
+            desalojado_por_syscall = true;
 
         } else if (strcmp(partes[0], "INIT_PROC") == 0) {
             int len = strlen(partes[1]) + 1;
@@ -390,6 +408,8 @@ void ciclo_cpu(void) {
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
             seguir_ejecutando = false;
+            // aca tampoco: el kernel nos devuelve el mismo PID de una para que sigamos
+            desalojado_por_syscall = true;
 
         // 
         } else if (strcmp(partes[0], "MOV_IN") == 0) {
@@ -401,6 +421,7 @@ void ciclo_cpu(void) {
                 enviar_segfault(pid);
                 guardar_al_salir = false;
                 seguir_ejecutando = false;
+                desalojado_por_syscall = true;
             } else {
                 uint32_t valor = 0;
                 leer_bytes_ms(dir_fisica, tam, &valor);
@@ -416,6 +437,7 @@ void ciclo_cpu(void) {
                 enviar_segfault(pid);
                 guardar_al_salir = false;
                 seguir_ejecutando = false;
+                desalojado_por_syscall = true;
             } else {
                 uint32_t valor = leer_reg(&contexto, partes[1]);
                 escribir_bytes_ms(dir_fisica, tam, &valor);
@@ -431,11 +453,13 @@ void ciclo_cpu(void) {
                 enviar_segfault(pid);
                 guardar_al_salir = false;
                 seguir_ejecutando = false;
+                desalojado_por_syscall = true;
             } else if (!traducir_direccion(dir_destino, tam, &fis_destino)) {
                 log_info(logger, "## PID: %d - SEGFAULT en COPY_MEM destino (dir lógica: %d)", pid, dir_destino);
                 enviar_segfault(pid);
                 guardar_al_salir = false;
                 seguir_ejecutando = false;
+                desalojado_por_syscall = true;
             } else {
                 void* buf = malloc(tam);
                 leer_bytes_ms(fis_origen, tam, buf);
@@ -451,21 +475,28 @@ void ciclo_cpu(void) {
             eliminar_paquete(p);
             seguir_ejecutando = false;
             guardar_al_salir = false;
+            desalojado_por_syscall = true;
 
         }
 
         if (!pc_modificado) contexto.pc++;
         string_array_destroy(partes);
         free(instruccion);
-        if (hay_interrupcion) {
+        if (!desalojado_por_syscall && hay_interrupcion) {
             log_info(logger, "## Interrupción recibida");
             seguir_ejecutando = false;
         }
         }
 
 
-        if (guardar_al_salir) guardar_contexto(pid, &contexto);
-        if (hay_interrupcion) {
+        if (guardar_al_salir) {
+            log_info(logger, "## PID: %d - antes de irse: AX=%d BX=%d CX=%d DX=%d EAX=%d EBX=%d ECX=%d EDX=%d SI=%d DI=%d PC=%d",
+                     pid, contexto.ax, contexto.bx, contexto.cx, contexto.dx,
+                     contexto.eax, contexto.ebx, contexto.ecx, contexto.edx,
+                     contexto.si, contexto.di, contexto.pc);
+            guardar_contexto(pid, &contexto);
+        }
+        if (!desalojado_por_syscall && hay_interrupcion) {
             hay_interrupcion = 0;
             t_paquete* p = crear_paquete();
             p->codigo_operacion = INTERRUPCION;
@@ -473,6 +504,7 @@ void ciclo_cpu(void) {
             enviar_paquete(p, socket_kscheduler);
             eliminar_paquete(p);
         }
+        hay_interrupcion = 0;
     }
 }
 

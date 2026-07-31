@@ -74,6 +74,20 @@ int resultado_lectura_mem_ok;
 void* resultado_lectura_mem_bytes;
 uint32_t resultado_lectura_mem_tam;
 
+// MEM_ALLOC (CREAR_SEGMENTO) y la desuspension son las unicas dos operaciones
+// que pueden terminar disparando una compactacion en KM. Antes usaban
+// mutex_pedido_km como todo el resto, pero ese mutex se mantiene agarrado
+// durante TODO el ida y vuelta - y una compactacion depende de que OTRAS CPUs
+// (hacienda STDOUT, STDIN, etc) completen su propio pedido a KM para poder
+// liberarse y que la evacuacion termine. Si esas otras CPUs necesitan el mismo
+// mutex_pedido_km para mandar su pedido, quedan esperando un mutex que nunca
+// se libera -> deadlock. Por eso estas dos usan un mutex aparte, que solo las
+// serializa entre ellas (para que no se pisen si las dos disparan compactacion
+// a la vez) sin bloquear a nadie mas.
+pthread_mutex_t mutex_operacion_compactable;
+sem_t sem_resultado_mem_alloc;
+int resultado_mem_alloc;
+
 t_list* lista_modulos_io;
 pthread_mutex_t mutex_lista_io;
 t_list* lista_mutexes;
@@ -135,6 +149,7 @@ void* controlador_quantum(void* arg);
 void enviar_interrupcion(int socket_cpu);
 void intentar_desuspender_procesos(); // Prototipo
 void* hilo_intentar_desuspender(void* arg); // Prototipo
+void* hilo_esperar_evacuacion(void* arg); // Prototipo
 
 bool proceso_sigue_en_ejecucion(int pid){
     t_pcb* pcb = buscar_pcb_por_pid(pid);
@@ -188,6 +203,8 @@ void inicializar_colas_ready() {
     sem_init(&sem_resultado_km, 0, 0);
     sem_init(&sem_resultado_susp, 0, 0);
     sem_init(&sem_resultado_lectura_mem, 0, 0);
+    pthread_mutex_init(&mutex_operacion_compactable, NULL);
+    sem_init(&sem_resultado_mem_alloc, 0, 0);
 }
 
 void mover_a_cola_correcta(t_pcb* pcb) {
@@ -208,34 +225,47 @@ void mover_a_cola_correcta(t_pcb* pcb) {
 
 void reubicar_en_cola(t_pcb* pcb, int nueva_prioridad) {
     if (pcb == NULL) return;
+
     int prioridad_actual = pcb->prioridad;
     if (prioridad_actual == nueva_prioridad) return;
 
+    if (pcb->estado == EXEC) {
+        pcb->prioridad = nueva_prioridad;
+        return;
+    }
+
     if (pcb->estado == READY) {
         pthread_mutex_lock(&mutexes_ready[prioridad_actual]);
+
         t_queue* cola_origen = colas_ready[prioridad_actual];
         t_queue* cola_temp = queue_create();
         bool encontrado = false;
+
         while (!queue_is_empty(cola_origen)) {
             t_pcb* p = queue_pop(cola_origen);
+
             if (p->pid == pcb->pid && !encontrado) {
                 encontrado = true;
                 continue;
             }
+
             queue_push(cola_temp, p);
         }
-        while (!queue_is_empty(cola_temp)) {
+
+        while (!queue_is_empty(cola_temp))
             queue_push(cola_origen, queue_pop(cola_temp));
-        }
+
         queue_destroy(cola_temp);
         pthread_mutex_unlock(&mutexes_ready[prioridad_actual]);
     }
+
     pcb->prioridad = nueva_prioridad;
+
     if (pcb->estado == READY) {
         pthread_mutex_lock(&mutexes_ready[nueva_prioridad]);
         queue_push(colas_ready[nueva_prioridad], pcb);
         pthread_mutex_unlock(&mutexes_ready[nueva_prioridad]);
-        
+
         sem_post(&sem_procesos_en_ready_global);
         sem_post(&sem_procesos_en_ready[nueva_prioridad]);
     }
@@ -326,6 +356,13 @@ void* hilo_escucha_memoria(void* arg) {
                 break;
             }
             case SEGMENTO_CREADO:
+                // Usa su propio canal (mutex_operacion_compactable / sem_resultado_mem_alloc):
+                // ver el comentario ahi arriba sobre por que MEM_ALLOC no puede compartir
+                // mutex_pedido_km con el resto.
+                recv(socket_kernel_memory, &resultado_mem_alloc, sizeof(int), MSG_WAITALL);
+                sem_post(&sem_resultado_mem_alloc);
+                break;
+            case PROCESO_INICIADO:
             case SEGMENTO_ELIMINADO:
             case ESCRIBIR_MEMORIA:
                 recv(socket_kernel_memory, &resultado_pedido_km, sizeof(int), MSG_WAITALL);
@@ -363,46 +400,17 @@ void* hilo_escucha_memoria(void* arg) {
                 compactando = true;
                 pthread_mutex_unlock(&mutex_compactando);
 
-                // Marcar como "desalojo por compactacion" a todos los procesos en EXEC
-                // excepto el que está esperando la respuesta del MEM_ALLOC (ya está pausado)
-                pthread_mutex_lock(&mutex_lista_todos_pcb);
-                for (int i = 0; i < list_size(lista_todos_pcb); i++) {
-                    t_pcb* p = list_get(lista_todos_pcb, i);
-                    if (p->estado == EXEC && p->cpu_socket != socket_cpu_en_mem_alloc) {
-                        p->motivo_desalojo = DESALOJO_POR_COMPACTACION;
-                    }
-                }
-                pthread_mutex_unlock(&mutex_lista_todos_pcb);
-
-                // Enviar interrupcion a las CPUs activas (excepto la que hizo MEM_ALLOC)
-                pthread_mutex_lock(&mutex_cpus);
-                for (int i = 0; i < list_size(cpus_conectadas); i++) {
-                    t_cpu* cpu = list_get(cpus_conectadas, i);
-                    if (!cpu->libre && cpu->socket != socket_cpu_en_mem_alloc) {
-                        enviar_interrupcion(cpu->socket_interrupt);
-                    }
-                }
-                pthread_mutex_unlock(&mutex_cpus);
-
-                // Esperar a que todas las CPUs desalojadas devuelvan sus procesos
-                bool all_libre = false;
-                while (!all_libre) {
-                    usleep(5000);
-                    pthread_mutex_lock(&mutex_cpus);
-                    all_libre = true;
-                    for (int i = 0; i < list_size(cpus_conectadas); i++) {
-                        t_cpu* cpu = list_get(cpus_conectadas, i);
-                        if (!cpu->libre && cpu->socket != socket_cpu_en_mem_alloc) {
-                            all_libre = false;
-                            break;
-                        }
-                    }
-                    pthread_mutex_unlock(&mutex_cpus);
-                }
-
-                // Confirmar a KM que las CPUs estan desalojadas
-                int cod = CPUS_DESALOJADAS;
-                send(socket_kernel_memory, &cod, sizeof(int), 0);
+                // El resto (marcar/desalojar CPUs, esperar a que se liberen y avisarle
+                // a KM) se dispara en un hilo aparte: este hilo (hilo_escucha_memoria)
+                // es el UNICO que lee las respuestas que manda KM (por ej. la de un
+                // LEER_MEMORIA de un STDOUT). Si nos quedaramos aca esperando a que las
+                // CPUs se liberen, dejariamos de leer esas respuestas - y alguna de esas
+                // CPUs puede necesitar justo esa respuesta para terminar su syscall y
+                // liberarse. Mismo motivo que hilo_intentar_desuspender (ver comentario
+                // en NUEVA_MEMORIA_DISPONIBLE).
+                pthread_t hilo_evac;
+                pthread_create(&hilo_evac, NULL, hilo_esperar_evacuacion, NULL);
+                pthread_detach(hilo_evac);
                 break;
             }
             case FIN_COMPACTACION: {
@@ -581,8 +589,12 @@ void crear_proceso_inicial(char* path) {
     agregar_a_paquete(paquete, path, strlen(path) + 1);
     pthread_mutex_lock(&mutex_pedido_km);
     enviar_paquete(paquete, socket_kernel_memory);
-    pthread_mutex_unlock(&mutex_pedido_km);
     eliminar_paquete(paquete);
+    // Esperar a que KM termine de registrar el proceso antes de exponerlo al
+    // planificador: si no, una CPU libre podria pedir su contexto antes de que
+    // exista en lista_procesos (race condition).
+    sem_wait_ei(&sem_resultado_km);
+    pthread_mutex_unlock(&mutex_pedido_km);
 
     sem_post(&sem_procesos_en_new);
 }
@@ -625,8 +637,12 @@ void crear_nuevo_proceso(char* path, int prioridad) {
     agregar_a_paquete(paquete, path, strlen(path) + 1);
     pthread_mutex_lock(&mutex_pedido_km);
     enviar_paquete(paquete, socket_kernel_memory);
-    pthread_mutex_unlock(&mutex_pedido_km);
     eliminar_paquete(paquete);
+    // Esperar a que KM termine de registrar el proceso antes de exponerlo al
+    // planificador: si no, una CPU libre podria pedir su contexto antes de que
+    // exista en lista_procesos (race condition).
+    sem_wait_ei(&sem_resultado_km);
+    pthread_mutex_unlock(&mutex_pedido_km);
 
     sem_post(&sem_procesos_en_new);
 }
@@ -850,6 +866,56 @@ void* hilo_intentar_desuspender(void* arg) {
     return NULL;
 }
 
+// Dispara los desalojos y espera a que todas las CPUs afectadas se liberen
+// antes de confirmarle a KM que puede compactar. Corre en su propio hilo
+// (ver comentario en el case INICIAR_COMPACTACION) para no bloquear a
+// hilo_escucha_memoria, que tiene que seguir leyendo el socket mientras tanto.
+void* hilo_esperar_evacuacion(void* arg) {
+    (void)arg;
+
+    // Marcar como "desalojo por compactacion" a todos los procesos en EXEC
+    // excepto el que está esperando la respuesta del MEM_ALLOC (ya está pausado)
+    pthread_mutex_lock(&mutex_lista_todos_pcb);
+    for (int i = 0; i < list_size(lista_todos_pcb); i++) {
+        t_pcb* p = list_get(lista_todos_pcb, i);
+        if (p->estado == EXEC && p->cpu_socket != socket_cpu_en_mem_alloc) {
+            p->motivo_desalojo = DESALOJO_POR_COMPACTACION;
+        }
+    }
+    pthread_mutex_unlock(&mutex_lista_todos_pcb);
+
+    // Enviar interrupcion a las CPUs activas (excepto la que hizo MEM_ALLOC)
+    pthread_mutex_lock(&mutex_cpus);
+    for (int i = 0; i < list_size(cpus_conectadas); i++) {
+        t_cpu* cpu = list_get(cpus_conectadas, i);
+        if (!cpu->libre && cpu->socket != socket_cpu_en_mem_alloc) {
+            enviar_interrupcion(cpu->socket_interrupt);
+        }
+    }
+    pthread_mutex_unlock(&mutex_cpus);
+
+    // Esperar a que todas las CPUs desalojadas devuelvan sus procesos
+    bool all_libre = false;
+    while (!all_libre) {
+        usleep(5000);
+        pthread_mutex_lock(&mutex_cpus);
+        all_libre = true;
+        for (int i = 0; i < list_size(cpus_conectadas); i++) {
+            t_cpu* cpu = list_get(cpus_conectadas, i);
+            if (!cpu->libre && cpu->socket != socket_cpu_en_mem_alloc) {
+                all_libre = false;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&mutex_cpus);
+    }
+
+    // Confirmar a KM que las CPUs estan desalojadas
+    int cod = CPUS_DESALOJADAS;
+    send(socket_kernel_memory, &cod, sizeof(int), 0);
+    return NULL;
+}
+
 void intentar_desuspender_procesos() {
     pthread_mutex_lock(&mutex_susp_ready);
     
@@ -876,7 +942,12 @@ void intentar_desuspender_procesos() {
     }
     queue_destroy(temp_q);
 
-    pthread_mutex_lock(&mutex_pedido_km);
+    // Usa mutex_operacion_compactable (no mutex_pedido_km): esta espera puede
+    // terminar disparando una compactacion, que depende de que otras CPUs
+    // (en medio de un STDOUT, STDIN, etc) completen su propio pedido a KM para
+    // liberarse. Si esta espera tuviera agarrado el mutex que esas CPUs
+    // necesitan para mandar SU pedido, nunca lo van a poder mandar -> deadlock.
+    pthread_mutex_lock(&mutex_operacion_compactable);
     t_paquete* pedido = crear_paquete();
     pedido->codigo_operacion = DESSUSPENDER_PROCESO;
     agregar_a_paquete(pedido, &(candidato->pid), sizeof(uint32_t));
@@ -885,7 +956,7 @@ void intentar_desuspender_procesos() {
 
     sem_wait_ei(&sem_resultado_susp);
     int resp_cod = resultado_susp_cod;
-    pthread_mutex_unlock(&mutex_pedido_km);
+    pthread_mutex_unlock(&mutex_operacion_compactable);
 
     if (resp_cod == PROCESO_DESSUSPENDIDO) {
         // Remover candidato de la cola
@@ -1224,8 +1295,10 @@ void manejar_mutex_lock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
         }
         pcb->estado = BLOCK;
         pcb->generacion_bloqueo++; // no es un bloqueo de IO: invalida cualquier monitor de suspension viejo
+
         queue_push(m->cola_bloqueados, pcb);
         pthread_mutex_unlock(&m->mutex_interno);
+        liberar_cpu_por_socket(socket_cpu);
         log_info(logger, "(%d) MUTEX_LOCK '%s': ocupado por (%d), proceso pasa a BLOCK",
                  pid, nombre_mutex, m->pid_owner);
         heredar_prioridad(m, pid);
@@ -1266,6 +1339,7 @@ void manejar_mutex_unlock(int socket_cpu, uint32_t pid, char* nombre_mutex) {
 
     if (!queue_is_empty(m->cola_bloqueados)) {
         t_pcb* siguiente = queue_pop(m->cola_bloqueados);
+        m->libre = false;
         m->pid_owner = siguiente->pid;
         m->prioridad_original_owner = -1;
         pthread_mutex_unlock(&m->mutex_interno);
@@ -1302,7 +1376,8 @@ void devolver_proceso_a_cpu(int socket_cpu, uint32_t pid) {
     pthread_mutex_unlock(&mutex_cpus);
 
     if (cpu == NULL) return;
-
+    if (pcb->estado != EXEC)
+    return;
     enviar_pcb_a_cpu(cpu, pcb);
 }
 
@@ -1359,7 +1434,7 @@ void manejar_op_cpu(int socket, int op_code) {
             t_pcb* pcb_sleep = buscar_pcb_por_pid(pid);
             bloqueado_por_irse_a_io(pcb_sleep, "SLEEP", pedido);
             liberar_cpu_por_socket(socket);
-            log_info(logger, "(%d) - SLEEP %d ms: proceso bloqueado", pid, tiempo_ms);
+            log_info(logger, "## (%d) - SLEEP %d ms: proceso bloqueado", pid, tiempo_ms);
 
         } else if (strcmp(syscall, "STDOUT") == 0) {
             uint32_t dir_logica = *(uint32_t*) list_get(datos, 2);
@@ -1396,7 +1471,7 @@ void manejar_op_cpu(int socket, int op_code) {
             t_pcb* pcb_stdout = buscar_pcb_por_pid(pid);
             bloqueado_por_irse_a_io(pcb_stdout, "STDOUT", pedido);
             liberar_cpu_por_socket(socket);
-            log_info(logger, "(%d) - STDOUT dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
+            log_info(logger, "## (%d) - STDOUT dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
 
         } else if (strcmp(syscall, "STDIN") == 0) {
             uint32_t dir_logica = *(uint32_t*) list_get(datos, 2);
@@ -1409,13 +1484,13 @@ void manejar_op_cpu(int socket, int op_code) {
             t_pcb* pcb_stdin = buscar_pcb_por_pid(pid);
             bloqueado_por_irse_a_io(pcb_stdin, "STDIN", pedido);
             liberar_cpu_por_socket(socket);
-            log_info(logger, "(%d) - STDIN dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
+            log_info(logger, "## (%d) - STDIN dir=%u tam=%u: proceso bloqueado", pid, dir_logica, tam);
 
         } else if (strcmp(syscall, "MEM_ALLOC") == 0) {
             int id_seg = *(int*) list_get(datos, 2);
             uint32_t tam = *(uint32_t*) list_get(datos, 3);
 
-            pthread_mutex_lock(&mutex_pedido_km);
+            pthread_mutex_lock(&mutex_operacion_compactable);
             socket_cpu_en_mem_alloc = socket; // identificar esta CPU durante compactacion
 
             t_paquete* pedido = crear_paquete();
@@ -1426,11 +1501,11 @@ void manejar_op_cpu(int socket, int op_code) {
             enviar_paquete(pedido, socket_kernel_memory);
             eliminar_paquete(pedido);
 
-            sem_wait_ei(&sem_resultado_km);
-            int resultado = resultado_pedido_km;
+            sem_wait_ei(&sem_resultado_mem_alloc);
+            int resultado = resultado_mem_alloc;
 
             socket_cpu_en_mem_alloc = -1;
-            pthread_mutex_unlock(&mutex_pedido_km);
+            pthread_mutex_unlock(&mutex_operacion_compactable);
 
             if (resultado == 0) {
                 log_info(logger, "(%d) Segmento %d creado", pid, id_seg);
