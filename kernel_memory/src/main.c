@@ -46,6 +46,29 @@ bool bloques_swap_inicializados = false;
 
 int compaction_delay; // ms que dura la compactacion (COMPACTION_DELAY)
 
+// Estado de la compactacion en curso, si hay una. CREAR_SEGMENTO y
+// DESSUSPENDER_PROCESO pueden pedir compactar cuando hay espacio pero
+// fragmentado. Antes esto se resolvia bloqueando el hilo entero (mandar
+// INICIAR_COMPACTACION y quedarse en un recv() esperando la confirmacion),
+// pero mientras tanto este mismo hilo es el unico que atiende TODO lo que
+// venga de KS por este socket (LEER_MEMORIA, ESCRIBIR_MEMORIA, etc) - y esas
+// operaciones son justo las que necesita completar una CPU para poder
+// liberarse y que KS confirme la evacuacion. Bloquearse aca era un deadlock:
+// la evacuacion nunca terminaba porque dependia de un pedido que este mismo
+// hilo nunca iba a leer. Ahora en cambio: se guarda que operacion quedo
+// pendiente y se vuelve al loop principal para seguir atendiendo; cuando
+// llega CPUS_DESALOJADAS (como una operacion mas) se retoma.
+typedef enum { COMPACTACION_NINGUNA, COMPACTACION_POR_SEGMENTO, COMPACTACION_POR_DESUSPENSION } t_motivo_compactacion;
+
+typedef struct {
+    t_motivo_compactacion motivo;
+    int pid;
+    int id_segmento; // valido si motivo == COMPACTACION_POR_SEGMENTO
+    uint32_t tamanio; // valido si motivo == COMPACTACION_POR_SEGMENTO
+} t_compactacion_pendiente;
+
+t_compactacion_pendiente compactacion_pendiente = { COMPACTACION_NINGUNA, 0, 0, 0 };
+
 void compactar_memoria();
 void consolidar_huecos(void); 
 
@@ -167,7 +190,7 @@ t_ubicacion ubicar_segmento(int pid, uint32_t dir_logica, uint32_t tamanio) {
 // memoria principal). Como SWAP solo lee/escribe bloques completos, escribir
 // implica traer el bloque entero, pisar la parte que corresponde y volver a
 // mandarlo (read-modify-write).
-void* leer_de_segmento_suspendido(t_segmento_suspendido* suspendido, uint32_t desplazamiento, uint32_t tamanio) {
+void* leer_de_segmento_suspendido(int pid, t_segmento_suspendido* suspendido, uint32_t desplazamiento, uint32_t tamanio) {
     void* resultado = malloc(tamanio);
     uint32_t leidos = 0;
 
@@ -181,6 +204,7 @@ void* leer_de_segmento_suspendido(t_segmento_suspendido* suspendido, uint32_t de
 
         int cod_op = LEER_BLOQUE_SWAP;
         send(socket_swap, &cod_op, sizeof(int), 0);
+        send(socket_swap, &pid, sizeof(int), 0);
         send(socket_swap, &numero_bloque, sizeof(uint32_t), 0);
         void* bloque = malloc(block_size_swap);
         recv(socket_swap, bloque, block_size_swap, MSG_WAITALL);
@@ -193,7 +217,7 @@ void* leer_de_segmento_suspendido(t_segmento_suspendido* suspendido, uint32_t de
     return resultado;
 }
 
-void escribir_en_segmento_suspendido(t_segmento_suspendido* suspendido, uint32_t desplazamiento, void* bytes, uint32_t tamanio) {
+void escribir_en_segmento_suspendido(int pid, t_segmento_suspendido* suspendido, uint32_t desplazamiento, void* bytes, uint32_t tamanio) {
     uint32_t escritos = 0;
 
     while (escritos < tamanio) {
@@ -206,6 +230,7 @@ void escribir_en_segmento_suspendido(t_segmento_suspendido* suspendido, uint32_t
 
         int cod_op = LEER_BLOQUE_SWAP;
         send(socket_swap, &cod_op, sizeof(int), 0);
+        send(socket_swap, &pid, sizeof(int), 0);
         send(socket_swap, &numero_bloque, sizeof(uint32_t), 0);
         void* bloque = malloc(block_size_swap);
         recv(socket_swap, bloque, block_size_swap, MSG_WAITALL);
@@ -214,6 +239,7 @@ void escribir_en_segmento_suspendido(t_segmento_suspendido* suspendido, uint32_t
 
         cod_op = ESCRIBIR_BLOQUE_SWAP;
         send(socket_swap, &cod_op, sizeof(int), 0);
+        send(socket_swap, &pid, sizeof(int), 0);
         send(socket_swap, &numero_bloque, sizeof(uint32_t), 0);
         send(socket_swap, bloque, block_size_swap, 0);
         free(bloque);
@@ -237,8 +263,18 @@ static void manejar_kernel_scheduler(int socket) {
                 t_list* datos = recibir_paquete(socket);
                 uint32_t* pid = list_get(datos, 0);
                 char*    path = list_get(datos, 1);
-                crear_proceso((int)*pid, path);
+                int resultado = crear_proceso((int)*pid, path);
                 list_destroy_and_destroy_elements(datos, free);
+
+                // El scheduler espera esta confirmacion antes de pasar el proceso a
+                // READY: sin ella, si hay una CPU libre puede llegar a pedir el
+                // contexto de este PID antes de que crear_proceso() termine de
+                // agregarlo a lista_procesos (race condition).
+                int cod_resp = PROCESO_INICIADO;
+                pthread_mutex_lock(&mutex_socket_scheduler);
+                send(socket, &cod_resp, sizeof(int), 0);
+                send(socket, &resultado, sizeof(int), 0);
+                pthread_mutex_unlock(&mutex_socket_scheduler);
                 break;
             }
             case SUSPENDER_PROCESO: {
@@ -262,32 +298,27 @@ static void manejar_kernel_scheduler(int socket) {
 
                 int resultado = desuspender_proceso((int)pid);
 
-                pthread_mutex_lock(&mutex_socket_scheduler);
                 if (resultado == -2) {
-                    // Hay espacio pero fragmentado: mismo protocolo de compactacion que CREAR_SEGMENTO
+                    // Hay espacio pero fragmentado: pedirle a KS que desaloje las CPUs
+                    // y seguir atendiendo. NO nos quedamos esperando aca (ver comentario
+                    // en la declaracion de t_compactacion_pendiente) - retomamos este
+                    // pedido cuando llegue CPUS_DESALOJADAS.
                     log_info(logger, "## Inicio de compactación");
+                    compactacion_pendiente.motivo = COMPACTACION_POR_DESUSPENSION;
+                    compactacion_pendiente.pid = (int)pid;
 
+                    pthread_mutex_lock(&mutex_socket_scheduler);
                     int cod = INICIAR_COMPACTACION;
                     send(socket, &cod, sizeof(int), 0);
-
-                    int confirmacion;
-                    recv(socket, &confirmacion, sizeof(int), MSG_WAITALL);
-
-                    compactar_memoria();
-                    usleep_ei(compaction_delay * 1000);
-
-                    log_info(logger, "## Fin de compactación");
-
-                    int fin = FIN_COMPACTACION;
-                    send(socket, &fin, sizeof(int), 0);
-
-                    resultado = desuspender_proceso((int)pid);
+                    pthread_mutex_unlock(&mutex_socket_scheduler);
+                    break;
                 }
 
                 // Si fue exitoso mandamos PROCESO_DESSUSPENDIDO, sino un codigo de error
                 // (DESSUSPENSION_FALLIDA, nunca -1: ese valor lo usa recibir_operacion para "se cayo la conexion")
                 int cod_resp = (resultado == 0) ? PROCESO_DESSUSPENDIDO : DESSUSPENSION_FALLIDA;
 
+                pthread_mutex_lock(&mutex_socket_scheduler);
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &pid, sizeof(int), 0);
                 pthread_mutex_unlock(&mutex_socket_scheduler);
@@ -302,29 +333,20 @@ static void manejar_kernel_scheduler(int socket) {
 
                 int resultado = crear_segmento((int)pid, id_seg, tam);
 
-                pthread_mutex_lock(&mutex_socket_scheduler);
                 if (resultado == -2) {
-                    // Hay espacio pero fragmentado: iniciar protocolo de compactacion
+                    // Hay espacio pero fragmentado: mismo mecanismo que DESSUSPENDER_PROCESO,
+                    // no bloquear este hilo esperando la evacuacion.
                     log_info(logger, "## Inicio de compactación");
+                    compactacion_pendiente.motivo = COMPACTACION_POR_SEGMENTO;
+                    compactacion_pendiente.pid = (int)pid;
+                    compactacion_pendiente.id_segmento = id_seg;
+                    compactacion_pendiente.tamanio = tam;
 
+                    pthread_mutex_lock(&mutex_socket_scheduler);
                     int cod = INICIAR_COMPACTACION;
                     send(socket, &cod, sizeof(int), 0);
-
-                    // Esperar que KS desaloje todas las CPUs
-                    int confirmacion;
-                    recv(socket, &confirmacion, sizeof(int), MSG_WAITALL);
-
-                    // Mover todos los segmentos al inicio de la memoria fisica
-                    compactar_memoria();
-                    usleep_ei(compaction_delay * 1000);
-
-                    log_info(logger, "## Fin de compactación");
-
-                    int fin = FIN_COMPACTACION;
-                    send(socket, &fin, sizeof(int), 0);
-
-                    // Reintentar con la memoria ya compactada
-                    resultado = crear_segmento((int)pid, id_seg, tam);
+                    pthread_mutex_unlock(&mutex_socket_scheduler);
+                    break;
                 }
 
                 if (resultado == -3) {
@@ -335,9 +357,54 @@ static void manejar_kernel_scheduler(int socket) {
                 }
 
                 int cod_resp = SEGMENTO_CREADO;
+                pthread_mutex_lock(&mutex_socket_scheduler);
                 send(socket, &cod_resp, sizeof(int), 0);
                 send(socket, &resultado, sizeof(int), 0);
                 pthread_mutex_unlock(&mutex_socket_scheduler);
+                break;
+            }
+            case CPUS_DESALOJADAS: {
+                // KS ya desalojo todas las CPUs necesarias: ahora si podemos mover
+                // segmentos de lugar sin que ninguna las este leyendo/escribiendo.
+                compactar_memoria();
+                usleep_ei(compaction_delay * 1000);
+                log_info(logger, "## Fin de compactación");
+
+                pthread_mutex_lock(&mutex_socket_scheduler);
+                int fin = FIN_COMPACTACION;
+                send(socket, &fin, sizeof(int), 0);
+                pthread_mutex_unlock(&mutex_socket_scheduler);
+
+                // Retomar el pedido que disparo la compactacion
+                if (compactacion_pendiente.motivo == COMPACTACION_POR_SEGMENTO) {
+                    int pid       = compactacion_pendiente.pid;
+                    int id_seg    = compactacion_pendiente.id_segmento;
+                    uint32_t tam  = compactacion_pendiente.tamanio;
+
+                    int resultado = crear_segmento(pid, id_seg, tam);
+                    if (resultado == -3) {
+                        registrar_segmento_pendiente(pid, id_seg, tam);
+                    }
+
+                    int cod_resp = SEGMENTO_CREADO;
+                    pthread_mutex_lock(&mutex_socket_scheduler);
+                    send(socket, &cod_resp, sizeof(int), 0);
+                    send(socket, &resultado, sizeof(int), 0);
+                    pthread_mutex_unlock(&mutex_socket_scheduler);
+
+                } else if (compactacion_pendiente.motivo == COMPACTACION_POR_DESUSPENSION) {
+                    uint32_t pid = (uint32_t) compactacion_pendiente.pid;
+
+                    int resultado = desuspender_proceso((int)pid);
+                    int cod_resp = (resultado == 0) ? PROCESO_DESSUSPENDIDO : DESSUSPENSION_FALLIDA;
+
+                    pthread_mutex_lock(&mutex_socket_scheduler);
+                    send(socket, &cod_resp, sizeof(int), 0);
+                    send(socket, &pid, sizeof(int), 0);
+                    pthread_mutex_unlock(&mutex_socket_scheduler);
+                }
+
+                compactacion_pendiente.motivo = COMPACTACION_NINGUNA;
                 break;
             }
             case ELIMINAR_SEGMENTO: {
@@ -377,7 +444,7 @@ static void manejar_kernel_scheduler(int socket) {
                     bytes = leer_de_memoria(ubic.dir_fisica, tam);
                     log_info(logger, "## PID: %d - Lectura - Dir. Física: %d - Tamaño: %d", pid, ubic.dir_fisica, tam);
                 } else if (ubic.tipo == UBICACION_SWAP) {
-                    bytes = leer_de_segmento_suspendido(ubic.suspendido, ubic.desplazamiento, tam);
+                    bytes = leer_de_segmento_suspendido((int)pid, ubic.suspendido, ubic.desplazamiento, tam);
                     log_info(logger, "## PID: %d - Lectura - Segmento suspendido en SWAP - Tamaño: %d", pid, tam);
                 } else {
                     log_error(logger, "LEER_MEMORIA: PID: %d - direccion logica %u (tam %u) invalida", pid, dir_logica, tam);
@@ -410,7 +477,7 @@ static void manejar_kernel_scheduler(int socket) {
                     escribir_en_memoria(ubic.dir_fisica, bytes, tam);
                     log_info(logger, "## PID: %d - Escritura - Dir. Física: %d - Tamaño: %d", pid, ubic.dir_fisica, tam);
                 } else if (ubic.tipo == UBICACION_SWAP) {
-                    escribir_en_segmento_suspendido(ubic.suspendido, ubic.desplazamiento, bytes, tam);
+                    escribir_en_segmento_suspendido((int)pid, ubic.suspendido, ubic.desplazamiento, bytes, tam);
                     log_info(logger, "## PID: %d - Escritura - Segmento suspendido en SWAP - Tamaño: %d", pid, tam);
                 } else {
                     log_error(logger, "ESCRIBIR_MEMORIA: PID: %d - direccion logica %u (tam %u) invalida", pid, dir_logica, tam);
@@ -1336,6 +1403,7 @@ void suspender_proceso(int pid) {
 
             int cod_op = ESCRIBIR_BLOQUE_SWAP;
             send(socket_swap, &cod_op, sizeof(int), 0);
+            send(socket_swap, &pid, sizeof(int), 0);
             send(socket_swap, &numero_bloque_u, sizeof(uint32_t), 0);
             send(socket_swap, bloque, block_size_swap, 0);
             free(bloque);
@@ -1418,6 +1486,7 @@ int desuspender_proceso(int pid) {
 
             int cod_op = LEER_BLOQUE_SWAP;
             send(socket_swap, &cod_op, sizeof(int), 0);
+            send(socket_swap, &pid, sizeof(int), 0);
             send(socket_swap, &numero_bloque_u, sizeof(uint32_t), 0);
 
             void* bloque = malloc(block_size_swap);
