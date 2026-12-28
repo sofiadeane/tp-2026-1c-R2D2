@@ -1,9 +1,9 @@
 #include "utils/hello.h"
+#include <netinet/tcp.h>
 
 void saludar(char* quien) {
     printf("Hola desde %s!!\n", quien);
 }
-char* puerto;
 
 int iniciar_servidor(char* puerto) {
     int socket_servidor;
@@ -13,9 +13,6 @@ int iniciar_servidor(char* puerto) {
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE;
-
-    // char puerto_str[6];
-    // sprintf(puerto_str, "%d", puerto);
 
     if (getaddrinfo(NULL, puerto, &hints, &servinfo) != 0) {
         perror("Error en getaddrinfo");
@@ -34,6 +31,8 @@ int iniciar_servidor(char* puerto) {
 
     int activado = 1;
     setsockopt(socket_servidor, SOL_SOCKET, SO_REUSEADDR, &activado, sizeof(activado));
+    // Lo heredan las conexiones aceptadas (ver crear_conexion)
+    setsockopt(socket_servidor, IPPROTO_TCP, TCP_NODELAY, &activado, sizeof(activado));
 
     if (bind(socket_servidor, servinfo->ai_addr, servinfo->ai_addrlen) != 0) {
         perror("Error en bind");

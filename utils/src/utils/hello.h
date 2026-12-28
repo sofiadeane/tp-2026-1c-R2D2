@@ -13,13 +13,6 @@
 #include <commons/config.h>
 #include <arpa/inet.h>
 
-typedef struct {
-    int socket;
-    char* tipo;  // "CPU", "KERNEL", "SWAP", "MEMORY_STICK"
-    int id;      // Para CPUs
-    int tamanio; // Para Memory Sticks
-} t_cliente;
-
 typedef enum {
     CPU      = 1,
     KS       = 2,
@@ -33,8 +26,6 @@ void saludar(char* quien);
 
 int iniciar_servidor(char* puerto);
 void obtener_config();
-void* manejar_cliente(void* args);
-void aceptar_conexiones(int socket_servidor);
 
 extern t_config* config;
 extern t_log* logger;

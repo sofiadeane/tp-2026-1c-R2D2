@@ -18,8 +18,6 @@ extern char* puerto_kmemory;
 extern int socket_kmemory;
 
 
-#define MAX_MS 16
-
 typedef struct {
     int      socket;
     uint32_t tamanio;
@@ -29,17 +27,16 @@ typedef struct {
 extern t_info_ms lista_ms[MAX_MS];
 extern int num_ms;
 
-void conectar_memory_sticks(t_modulo mi_credencial);
+void conectar_memory_sticks(void);
 
 extern char* puerto_kinterrupt;
 extern int socket_interrupt;
-extern volatile int hay_interrupcion;
 
 extern int cpu_id;
 
 
 void ciclo_cpu(void);
-t_registros_cpu pedir_contexto(int pid);
+bool pedir_contexto(int pid, t_registros_cpu* contexto);
 void guardar_contexto(int pid, t_registros_cpu* contexto);
 char* fetch(int pid, uint32_t pc);
 uint32_t leer_reg(t_registros_cpu* ctx, char* nombre);
@@ -53,9 +50,8 @@ extern t_segmento tabla_segmentos[MAX_SEGMENTOS];
 extern int num_segmentos;
 
 bool traducir_direccion(uint32_t dir_logica, uint32_t tam, uint32_t* dir_fisica);
-void enviar_segfault(int pid);
-void leer_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* dest);
-void escribir_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* src);
+bool leer_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* dest);
+bool escribir_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* src);
 
 
 #endif

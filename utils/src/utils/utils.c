@@ -1,10 +1,7 @@
 #include "../utils/utils.h"
 #include "../utils/hello.h"
-
-t_list* cpus_conectadas = NULL;
-// saque de aca una variable no se era necesaria para todas 
-// sem_t sem_cpus_libres;
-pthread_mutex_t mutex_cpus = PTHREAD_MUTEX_INITIALIZER;
+#include <errno.h>
+#include <netinet/tcp.h>
 
 int crear_conexion(char *ip, char* puerto)
 {
@@ -15,8 +12,6 @@ int crear_conexion(char *ip, char* puerto)
 	hints.ai_family = AF_INET;
 	hints.ai_socktype = SOCK_STREAM;
 	//hints.ai_flags = AI_PASSIVE;
-
-	getaddrinfo(ip, puerto, &hints, &server_info);
 
 	if (getaddrinfo(ip, puerto, &hints, &server_info) != 0) {
 			perror("Error en getaddrinfo del cliente");
@@ -48,56 +43,56 @@ int crear_conexion(char *ip, char* puerto)
 
 	freeaddrinfo(server_info);
 
+	// Los mensajes son chicos y salen en varios send(): sin esto el sistema retiene el
+	// segundo hasta que confirman el primero (unos 40 ms por instruccion)
+	int activado = 1;
+	setsockopt(socket_cliente, IPPROTO_TCP, TCP_NODELAY, &activado, sizeof(activado));
+
 	return socket_cliente;
 }
 
-void liberar_conexion(int socket_cliente)
-{
-	close(socket_cliente);
-}
+// ---------------- Envio y recepcion por socket ----------------
 
-int esperar_conexion(int socket_servidor)
+// send() puede mandar solo una parte y, si el otro lado se cayo, mata al proceso con
+// SIGPIPE. Aca se insiste hasta mandar todo y la caida se informa devolviendo false.
+bool enviar_todo(int socket, const void* datos, size_t tamanio)
 {
-	log_info(logger,"estoy esperando un cliente");
-	// Aceptamos un nuevo cliente
-	int socket_cliente = accept(socket_servidor,NULL,NULL);
-	
-    if (socket_cliente == -1) {
-		log_error(logger, "No se pudo aceptar la conexion del cliente");
-		return -1;
+	const char* posicion = datos;
+	while (tamanio > 0) {
+		ssize_t enviados = send(socket, posicion, tamanio, MSG_NOSIGNAL);
+		if (enviados == -1 && errno == EINTR) continue;
+		if (enviados <= 0) return false;
+		posicion += enviados;
+		tamanio  -= enviados;
 	}
-
-    log_info(logger, "Se conecto un cliente!");
-
-	return socket_cliente;
+	return true;
 }
 
-
-void verificar_conexion(int socket_kernel_memory){
-	    if (socket_kernel_memory != -1) {
-        t_modulo mi_tipo = KS;
-        
-        if (send(socket_kernel_memory, &mi_tipo, sizeof(int), 0) == -1) {
-            perror("Error al enviar la identificación al servidor");
-            close(socket_kernel_memory);
-        } else {
-            printf("Identificación enviada. Esperando confirmación...\n");
-
-            int confirmacion = 0;
-            int bytes_recibidos = recv(socket_kernel_memory, &confirmacion, sizeof(int), 0);
-            
-            if (bytes_recibidos > 0 && confirmacion == 1) {
-                printf("¡Handshake exitoso! Conectado a Kernel Memory correctamente.\n");
-            } else {
-                printf("Error en el handshake. El servidor no confirmó la conexión.\n");
-                close(socket_kernel_memory);
-            }
-        }
-    } else {
-        printf("No se pudo establecer la conexión inicial a nivel red.\n");
-    }
+// Devuelve true solo si llegaron los `tamanio` bytes completos.
+bool recibir_todo(int socket, void* destino, size_t tamanio)
+{
+	char* posicion = destino;
+	while (tamanio > 0) {
+		ssize_t recibidos = recv(socket, posicion, tamanio, MSG_WAITALL);
+		if (recibidos == -1 && errno == EINTR) continue;
+		if (recibidos <= 0) return false;
+		posicion += recibidos;
+		tamanio  -= recibidos;
+	}
+	return true;
 }
 
+// Recibe un texto precedido por su largo. El largo lo elige el que manda, asi que se
+// rechaza si no entra en `destino`; el resultado siempre queda terminado en '\0'.
+bool recibir_cadena(int socket, char* destino, int capacidad)
+{
+	int largo;
+	if (!recibir_todo(socket, &largo, sizeof(int))) return false;
+	if (largo <= 0 || largo > capacidad) return false;
+	if (!recibir_todo(socket, destino, largo)) return false;
+	destino[largo - 1] = '\0';
+	return true;
+}
 
 // Funciones para manejar mensajes
 
@@ -113,26 +108,6 @@ void* serializar_paquete(t_paquete* paquete, int bytes)
 	memcpy(magic + desplazamiento, paquete->buffer->stream, paquete->buffer->size);
 
 	return magic;
-}
-
-void enviar_mensaje(char* mensaje, int socket_cliente)
-{
-	t_paquete* paquete = malloc(sizeof(t_paquete));
-
-	paquete->codigo_operacion = MENSAJE;
-	paquete->buffer = malloc(sizeof(t_buffer));
-	paquete->buffer->size = strlen(mensaje) + 1;
-	paquete->buffer->stream = malloc(paquete->buffer->size);
-	memcpy(paquete->buffer->stream, mensaje, paquete->buffer->size);
-
-	int bytes = paquete->buffer->size + 2*sizeof(int);
-
-	void* a_enviar = serializar_paquete(paquete, bytes);
-
-	send(socket_cliente, a_enviar, bytes, 0);
-
-	free(a_enviar);
-	eliminar_paquete(paquete);
 }
 
 void crear_buffer(t_paquete* paquete)
@@ -165,7 +140,7 @@ void enviar_paquete(t_paquete* paquete, int socket_cliente)
 	int bytes = paquete->buffer->size + 2*sizeof(int);
 	void* a_enviar = serializar_paquete(paquete, bytes);
 
-	send(socket_cliente, a_enviar, bytes, 0);
+	enviar_todo(socket_cliente, a_enviar, bytes);
 
 	free(a_enviar);
 }
@@ -177,278 +152,85 @@ void eliminar_paquete(t_paquete* paquete)
 	free(paquete);
 }
 
+// No cierra el socket: lo cierra quien lo abrio. Si se cerrara aca y despues otra vez en
+// el llamador, el segundo close() podria cerrar la conexion nueva de otro hilo.
 int recibir_operacion(int socket_cliente)
 {
 	int cod_op;
-	if(recv(socket_cliente, &cod_op, sizeof(int), MSG_WAITALL) > 0)
-		return cod_op;
-	else
-	{
-		close(socket_cliente);
-		return -1;
-	}
+	return recibir_todo(socket_cliente, &cod_op, sizeof(int)) ? cod_op : -1;
 }
 
-void* recibir_buffer(int* size, int socket_cliente){
-	void * buffer;
+// Devuelve NULL si se corto la conexion o si el tamanio es invalido. El buffer tiene un
+// '\0' de mas al final, para que tratarlo como texto nunca lea fuera de el.
+void* recibir_buffer(int* size, int socket_cliente)
+{
+	if (!recibir_todo(socket_cliente, size, sizeof(int))) return NULL;
+	if (*size < 0 || *size > MAX_BUFFER) return NULL;
 
-	recv(socket_cliente, size, sizeof(int), MSG_WAITALL);
-	buffer = malloc(*size);
-	recv(socket_cliente, buffer, *size, MSG_WAITALL);
-
+	void* buffer = calloc(1, (size_t) *size + 1);
+	if (buffer != NULL && !recibir_todo(socket_cliente, buffer, *size)) {
+		free(buffer);
+		return NULL;
+	}
 	return buffer;
 }
 
-void recibir_mensaje(int socket_cliente){
-	int size;
-	char* buffer = recibir_buffer(&size, socket_cliente);
-	log_info(logger, "Me llego el mensaje %s", buffer);
-	free(buffer);
-}
-
-t_list* recibir_paquete(int socket_cliente){
-	int size;
-	int desplazamiento = 0;
-	void * buffer;
-	t_list* valores = list_create();
-	int tamanio;
-
-	buffer = recibir_buffer(&size, socket_cliente);
-	while(desplazamiento < size)
-	{
-		memcpy(&tamanio, buffer + desplazamiento, sizeof(int));
-		desplazamiento+=sizeof(int);
-		char* valor = malloc(tamanio);
-		memcpy(valor, buffer+desplazamiento, tamanio);
-		desplazamiento+=tamanio;
-		list_add(valores, valor);
+static bool campo_valido(char tipo, const char* datos, int tamanio, int entero_anterior)
+{
+	switch (tipo) {
+		case 'i': return tamanio == sizeof(int);
+		case 's': return tamanio > 0 && datos[tamanio - 1] == '\0';
+		case 'r': return tamanio == sizeof(t_registros_cpu);
+		case 'b': return tamanio == entero_anterior;
+		default:  return false;
 	}
-	free(buffer);
-	return valores;
-}
-/*
-void* manejar_cliente(void* args) {
-    t_cliente_scheduler* cliente = (t_cliente_scheduler*)args;
-    
-    int ok = 1;
-    
-    if (strcmp(cliente->tipo, "CPU") == 0) {
-        send(cliente->socket, &ok, sizeof(int), 0);
-        log_info(logger, "## CPU %d conectada y lista", cliente->id);
-        
-        
-    } else if (strcmp(cliente->tipo, "IO") == 0) {
-        send(cliente->socket, &ok, sizeof(int), 0);
-        log_info(logger, "## I/O conectado y listo (socket %d)", cliente->socket);
-        
-    } else if (strcmp(cliente->tipo, "PROCESO") == 0) {
-        send(cliente->socket, &ok, sizeof(int), 0);
-        log_info(logger, "## Proceso conectado (socket %d)", cliente->socket);
-        
-    } else {
-        log_error(logger, "Tipo de cliente desconocido: %s", cliente->tipo);
-        close(cliente->socket);
-    }
-    
-    free(cliente->tipo);
-    free(cliente);
-    return NULL;
-}
-*/
-
-void* manejar_cliente(void* args) {
-    t_cliente* cliente = (t_cliente*)args;
-  
-    int ok = 1;
-    if (strcmp(cliente->tipo, "CPU") == 0) {
-        send(cliente->socket, &ok, sizeof(int), 0);
-        log_info(logger, "## CPU %d conectada y lista", cliente->id);
-    }
-    else if (strcmp(cliente->tipo, "KERNEL") == 0) {
-        send(cliente->socket, &ok, sizeof(int), 0);
-        log_info(logger, "## Kernel Scheduler conectado y listo (socket %d)", cliente->socket);
-    }
-    else if (strcmp(cliente->tipo, "SWAP") == 0) {
-        send(cliente->socket, &ok, sizeof(int), 0);
-        log_info(logger, "## SWAP conectado y listo");
-    }
-    else if (strcmp(cliente->tipo, "MEMORY_STICK") == 0) {
-        send(cliente->socket, &ok, sizeof(int), 0);
-        log_info(logger, "## Memory Stick de %d bytes conectada y lista", cliente->tamanio);
-    }
-    else if (strcmp(cliente->tipo, "IO") == 0) {
-        send(cliente->socket, &ok, sizeof(int), 0);
-        log_info(logger, "## I/O conectado y listo (socket %d)", cliente->socket);
-        
-    } 
-
-    atender_cliente(cliente->socket, cliente->tipo);
- 
-    close(cliente->socket);
-    free(cliente->tipo);
-    free(cliente);
-    return NULL;
 }
 
+// Separa un paquete en sus campos, comprobando que sean los que se esperan:
+//   'i' entero de 4 bytes, 's' texto, 'r' registros de la CPU,
+//   'b' bytes cuya cantidad es el entero anterior, '*' ignorar el resto.
+// Devuelve NULL si no cumple, asi nadie usa un campo que falta o que es mas corto.
+t_list* leer_campos(const char* stream, int size, const char* formato)
+{
+	t_list* campos = list_create();
+	int posicion = 0;
+	int entero_anterior = -1;
 
-void aceptar_conexiones(int socket_servidor) {
-    struct sockaddr_in dir_cliente;
-    socklen_t tam_direccion = sizeof(struct sockaddr_in);
-    
-    while (1) {
-        int socket_cliente = accept(socket_servidor, (struct sockaddr*)&dir_cliente, &tam_direccion);
-        
-        if (socket_cliente < 0) {
-            log_error(logger, "Error al aceptar conexión");
-            continue;
-        }
-      
-        log_info(logger, "## Nueva conexion entrante (socket %d)", socket_cliente);
+	for (; *formato != '\0' && *formato != '*'; formato++) {
+		int tamanio = -1;
+		if (size - posicion >= (int) sizeof(int)) {
+			memcpy(&tamanio, stream + posicion, sizeof(int));
+			posicion += sizeof(int);
+		}
+		if (tamanio < 0 || tamanio > size - posicion ||
+		    !campo_valido(*formato, stream + posicion, tamanio, entero_anterior)) {
+			list_destroy_and_destroy_elements(campos, free);
+			return NULL;
+		}
 
-     
-        int tipo;
-        recv(socket_cliente, &tipo, sizeof(int), 0);
-        
-        t_cliente* nuevo_cliente = malloc(sizeof(t_cliente));
-        nuevo_cliente->socket = socket_cliente;
-        nuevo_cliente->tipo = malloc(50);
-        
-        switch(tipo) {
-            case CPU:
-                strcpy(nuevo_cliente->tipo, "CPU");
-                recv(socket_cliente, &nuevo_cliente->id, sizeof(int), 0);
-                t_cpu* nueva_cpu = malloc(sizeof(t_cpu));
+		char* campo = calloc(1, (size_t) tamanio + 1);
+		memcpy(campo, stream + posicion, tamanio);
+		posicion += tamanio;
+		list_add(campos, campo);
+		if (*formato == 'i') memcpy(&entero_anterior, campo, sizeof(int));
+	}
 
-                nueva_cpu->id = nuevo_cliente->id;
-                nueva_cpu->socket = socket_cliente;
-                nueva_cpu->socket_interrupt = -1;
-                nueva_cpu->libre = true;
-
-                pthread_mutex_lock(&mutex_cpus);
-
-                list_add(cpus_conectadas, nueva_cpu);
-
-                pthread_mutex_unlock(&mutex_cpus);
-
-                sem_post(&sem_cpus_libres);
-                break;
-            case KS:
-                strcpy(nuevo_cliente->tipo, "KERNEL");
-                nuevo_cliente->id = -1;
-                break;
-            case SWAP:
-                strcpy(nuevo_cliente->tipo, "SWAP");
-                break;
-            case MEMSTICK:
-                strcpy(nuevo_cliente->tipo, "MEMORY_STICK");
-                recv(socket_cliente, &nuevo_cliente->tamanio, sizeof(int), 0);
-                break;
-			case IO:
-                strcpy(nuevo_cliente->tipo, "IO");
-                recv(socket_cliente, &nuevo_cliente->tamanio, sizeof(int), 0);
-                break;
-         
-            default:
-                log_error(logger, "## Identificacion fallida: tipo desconocido (%d) en socket %d", tipo, socket_cliente);
-                free(nuevo_cliente->tipo);
-                free(nuevo_cliente);
-                close(socket_cliente);
-                continue;
-        }
-     
-        log_info(logger, "## Identificacion correcta: modulo %s en socket %d", nuevo_cliente->tipo, socket_cliente);
-
-        pthread_t hilo;
-        pthread_create(&hilo, NULL, manejar_cliente, (void*)nuevo_cliente);
-        pthread_detach(hilo);
-    }
+	if (*formato == '\0' && posicion != size) {
+		list_destroy_and_destroy_elements(campos, free);
+		return NULL;
+	}
+	return campos;
 }
 
-void atender_cliente(int socket_cliente, char* tipo_cliente) {
-    int cod_op;
-    
-    // Bucle infinito escuchando peticiones
-    while ((cod_op = recibir_operacion(socket_cliente)) != -1) {
-        
-        switch (cod_op) {
-            case INICIAR_PROCESO:
-            log_info(logger, "Peticion de INICIAR_PROCESO recibida.");
-            t_list* paquete_inicio = recibir_paquete(socket_cliente);
-            
-            uint32_t* pid = list_get(paquete_inicio, 0);
-            char* path = list_get(paquete_inicio, 1);
-            log_info(logger, "Me pidieron crear estructuras para el PID %d con path %s", *pid, path);
-            
-            list_destroy_and_destroy_elements(paquete_inicio, free);
-            break;
-            case PEDIR_INSTRUCCIONES: {
-                t_list* paquete_inst = recibir_paquete(socket_cliente);
-                list_destroy_and_destroy_elements(paquete_inst, free);
-                log_info(logger, "Me pidieron instrucciones (%s). Devolviendo mock EXIT...", tipo_cliente);
-                op_code resp = PEDIR_INSTRUCCIONES;
-                send(socket_cliente, &resp, sizeof(op_code), 0);
-                char* mock_inst = "EXIT";
-                int mock_size = strlen(mock_inst) + 1;
-                send(socket_cliente, &mock_size, sizeof(int), 0);
-                send(socket_cliente, mock_inst, mock_size, 0);
-                break;
-            }
-            case PEDIR_CONTEXTO: {
-                t_list* paquete_ctx = recibir_paquete(socket_cliente);
-                list_destroy_and_destroy_elements(paquete_ctx, free);
-                t_registros_cpu ctx_mock = {0};
-                int ctx_size = sizeof(t_registros_cpu);
-                send(socket_cliente, &ctx_size, sizeof(int), 0);
-                send(socket_cliente, &ctx_mock, ctx_size, 0);
-                log_info(logger, "PEDIR_CONTEXTO: devolviendo contexto en cero (mock)");
-                break;
-            }
-            case GUARDAR_CONTEXTO: {
-                t_list* paquete_gctx = recibir_paquete(socket_cliente);
-                list_destroy_and_destroy_elements(paquete_gctx, free);
-                log_info(logger, "GUARDAR_CONTEXTO: recibido y descartado (mock)");
-                break;
-            }
-            case CONSULTAR_ESPACIO_LIBRE:
-                log_info(logger, "Me consultaron espacio libre. Devolviendo 4096...");
-                int espacio_mock = 4096;
-                send(socket_cliente, &espacio_mock, sizeof(int), 0);
-                break;
+t_list* recibir_campos(int socket_cliente, const char* formato)
+{
+	int size;
+	char* stream = recibir_buffer(&size, socket_cliente);
+	if (stream == NULL) return NULL;
 
-            case LEER_MEMORIA:
-            case ESCRIBIR_MEMORIA:
-                log_info(logger, "Petición de lectura/escritura recibida. Respondiendo OK...");
-                int ok = 1;
-                send(socket_cliente, &ok, sizeof(int), 0);
-                break;
-
-            case MENSAJE:
-                recibir_mensaje(socket_cliente);
-                break;
-
-            default:
-                log_warning(logger, "Operación desconocida o no implementada: %d", cod_op);
-                break;
-        }
-    }
-    
-    log_warning(logger, "El cliente %s se desconectó.", tipo_cliente);
-}
-
-t_cpu* registrar_cpu(int socket, int cpu_id) {
-    t_cpu* nueva_cpu = malloc(sizeof(t_cpu));
-    nueva_cpu->id = cpu_id;
-    nueva_cpu->socket = socket;
-    nueva_cpu->socket_interrupt = -1;
-    nueva_cpu->libre = true;
-
-    pthread_mutex_lock(&mutex_cpus);
-    list_add(cpus_conectadas, nueva_cpu);
-    pthread_mutex_unlock(&mutex_cpus);
-
-    sem_post(&sem_cpus_libres);
-
-    return nueva_cpu;
+	t_list* campos = leer_campos(stream, size, formato);
+	free(stream);
+	return campos;
 }
 
 uint32_t minimo_entre(uint32_t a, uint32_t b) {

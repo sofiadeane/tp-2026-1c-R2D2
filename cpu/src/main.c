@@ -1,13 +1,12 @@
 #include <utils/hello.h>
 #include "cpu.h"
+#include <errno.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 
 t_config* config;
 t_log* logger;
 t_log_level log_level;
-
-// Requerida por utils.c pero no usada directamente por CPU
-sem_t sem_cpus_libres;
 
 char* ip_kscheduler;
 char* puerto_kscheduler;
@@ -24,7 +23,7 @@ int cpu_pid_actual = -1; // PID del proceso en ejecucion (para logs de lectura/e
 
 char* puerto_kinterrupt;
 int socket_interrupt;
-volatile int hay_interrupcion = 0;
+atomic_int turno_interrumpido = 0; // turno que el kernel pidio desalojar
 
 int cpu_id;
 
@@ -84,7 +83,10 @@ bool traducir_direccion(uint32_t dir_logica, uint32_t tam, uint32_t* dir_fisica)
         }
     }
 
-    if (idx == -1 || desplazamiento + tam > tabla_segmentos[idx].limite) {
+    // Se compara restando: desplazamiento + tam puede dar la vuelta (son uint32_t) y un
+    // tamaño enorme pareceria entrar en el segmento.
+    if (idx == -1 || tam > tabla_segmentos[idx].limite ||
+        desplazamiento > tabla_segmentos[idx].limite - tam) {
         return false;
     }
 
@@ -92,27 +94,57 @@ bool traducir_direccion(uint32_t dir_logica, uint32_t tam, uint32_t* dir_fisica)
     return true;
 }
 
-void enviar_segfault(int pid) {
-    t_paquete* p = crear_paquete();
-    p->codigo_operacion = SEG_FAULT;
-    agregar_a_paquete(p, &pid, sizeof(int));
-    enviar_paquete(p, socket_kscheduler);
-    eliminar_paquete(p);
+// Se conecta a otro modulo, se identifica como CPU y espera el ok. Devuelve -1 si falla.
+static int conectar_modulo(char* ip, char* puerto) {
+    int sock = crear_conexion(ip, puerto);
+    if (sock == -1) return -1;
+
+    t_modulo mi_credencial = CPU;
+    int confirmacion = 0;
+    if (!enviar_todo(sock, &mi_credencial, sizeof(int)) ||
+        !enviar_todo(sock, &cpu_id, sizeof(int)) ||
+        !recibir_todo(sock, &confirmacion, sizeof(int)) || confirmacion != 1) {
+        close(sock);
+        return -1;
+    }
+    return sock;
 }
 
-// busca el índice del MS que contiene dir_fisica
+// Kernel Memory guarda el codigo y el contexto de todos los procesos: sin el no hay nada
+// que esta CPU pueda hacer.
+static void abortar_sin_kernel_memory(void) {
+    log_error(logger, "Kernel Memory desconectado, abortando ejecucion");
+    exit(EXIT_FAILURE);
+}
+
+// Busca el índice del MS que contiene dir_fisica. Si ninguno de los conocidos la contiene
+// puede ser que se haya conectado uno nuevo despues que esta CPU: se le vuelve a pedir la
+// lista a KM y se busca otra vez.
 static int buscar_ms(uint32_t dir_fisica) {
-    for (int i = 0; i < num_ms; i++) {
-        if (dir_fisica >= lista_ms[i].base_fisica &&
-            dir_fisica <  lista_ms[i].base_fisica + lista_ms[i].tamanio)
-            return i;
+    for (int intento = 0; intento < 2; intento++) {
+        for (int i = 0; i < num_ms; i++) {
+            if (dir_fisica >= lista_ms[i].base_fisica &&
+                dir_fisica -  lista_ms[i].base_fisica < lista_ms[i].tamanio)
+                return i;
+        }
+        if (intento == 0) {
+            int op = PEDIR_MEMORY_STICKS;
+            if (!enviar_todo(socket_kmemory, &op, sizeof(int))) abortar_sin_kernel_memory();
+            conectar_memory_sticks();
+        }
     }
     return -1;
 }
 
+static bool enviar_pedido_ms(int socket, int op, uint32_t dir_local, uint32_t tam) {
+    return enviar_todo(socket, &op, sizeof(int)) &&
+           enviar_todo(socket, &dir_local, sizeof(uint32_t)) &&
+           enviar_todo(socket, &tam, sizeof(uint32_t));
+}
+
 // Un pedido de lectura/escritura puede abarcar mas de un Memory Stick (2 o mas):
 // se va partiendo en tramos, uno por cada MS involucrado, hasta cubrir tam bytes.
-void leer_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* dest) {
+bool leer_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* dest) {
     uint32_t restante  = tam;
     uint32_t dir_actual = dir_fisica;
     char* destino = (char*) dest;
@@ -121,17 +153,15 @@ void leer_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* dest) {
         int i = buscar_ms(dir_actual);
         if (i == -1) {
             log_error(logger, "leer_bytes_ms: no se encontro Memory Stick para dir. fisica %u", dir_actual);
-            return;
+            return false;
         }
         uint32_t dir_local = dir_actual - lista_ms[i].base_fisica;
         uint32_t espacio   = lista_ms[i].tamanio - dir_local;
         uint32_t a_leer    = restante < espacio ? restante : espacio;
 
-        int op = LEER_MEMORIA;
-        send(lista_ms[i].socket, &op, sizeof(int), 0);
-        send(lista_ms[i].socket, &dir_local, sizeof(uint32_t), 0);
-        send(lista_ms[i].socket, &a_leer, sizeof(uint32_t), 0);
-        recv(lista_ms[i].socket, destino, a_leer, MSG_WAITALL);
+        int socket = lista_ms[i].socket;
+        if (!enviar_pedido_ms(socket, LEER_MEMORIA, dir_local, a_leer) ||
+            !recibir_todo(socket, destino, a_leer)) return false;
 
         destino    += a_leer;
         dir_actual += a_leer;
@@ -141,9 +171,10 @@ void leer_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* dest) {
     uint32_t valor_log = 0;
     memcpy(&valor_log, dest, tam < sizeof(uint32_t) ? tam : sizeof(uint32_t));
     log_info(logger, "PID: %d - Acción: LEER - Dirección Física: %d - Valor: %u", cpu_pid_actual, dir_fisica, valor_log);
+    return true;
 }
 
-void escribir_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* src) {
+bool escribir_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* src) {
     uint32_t restante  = tam;
     uint32_t dir_actual = dir_fisica;
     char* origen = (char*) src;
@@ -152,19 +183,17 @@ void escribir_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* src) {
         int i = buscar_ms(dir_actual);
         if (i == -1) {
             log_error(logger, "escribir_bytes_ms: no se encontro Memory Stick para dir. fisica %u", dir_actual);
-            return;
+            return false;
         }
         uint32_t dir_local = dir_actual - lista_ms[i].base_fisica;
         uint32_t espacio   = lista_ms[i].tamanio - dir_local;
         uint32_t a_escribir = restante < espacio ? restante : espacio;
 
-        int op = ESCRIBIR_MEMORIA;
-        send(lista_ms[i].socket, &op, sizeof(int), 0);
-        send(lista_ms[i].socket, &dir_local, sizeof(uint32_t), 0);
-        send(lista_ms[i].socket, &a_escribir, sizeof(uint32_t), 0);
-        send(lista_ms[i].socket, origen, a_escribir, 0);
-        int ok;
-        recv(lista_ms[i].socket, &ok, sizeof(int), MSG_WAITALL);
+        int socket = lista_ms[i].socket;
+        int ok = 0;
+        if (!enviar_pedido_ms(socket, ESCRIBIR_MEMORIA, dir_local, a_escribir) ||
+            !enviar_todo(socket, origen, a_escribir) ||
+            !recibir_todo(socket, &ok, sizeof(int)) || ok != 1) return false;
 
         origen     += a_escribir;
         dir_actual += a_escribir;
@@ -174,400 +203,456 @@ void escribir_bytes_ms(uint32_t dir_fisica, uint32_t tam, void* src) {
     uint32_t valor_log = 0;
     memcpy(&valor_log, src, tam < sizeof(uint32_t) ? tam : sizeof(uint32_t));
     log_info(logger, "PID: %d - Acción: ESCRIBIR - Dirección Física: %d - Valor: %u", cpu_pid_actual, dir_fisica, valor_log);
+    return true;
 }
 
-void conectar_memory_sticks(t_modulo mi_credencial) {
+// Recibe de KM la lista completa de Memory Sticks y se conecta a los que todavia no
+// conocia. La lista solo crece y siempre viene en el mismo orden, el del espacio fisico.
+void conectar_memory_sticks(void) {
     int n;
-    recv(socket_kmemory, &n, sizeof(int), MSG_WAITALL);
-    num_ms = 0;
-    uint32_t base = 0;
-    for (int i = 0; i < n && i < MAX_MS; i++) {
-        int ip_len;
-        char ip[64] = {0};
-        recv(socket_kmemory, &ip_len, sizeof(int), MSG_WAITALL);
-        recv(socket_kmemory, ip, ip_len, MSG_WAITALL);
+    if (!recibir_todo(socket_kmemory, &n, sizeof(int))) abortar_sin_kernel_memory();
 
-        int puerto_len;
-        char puerto[16] = {0};
-        recv(socket_kmemory, &puerto_len, sizeof(int), MSG_WAITALL);
-        recv(socket_kmemory, puerto, puerto_len, MSG_WAITALL);
-
+    bool sigue_la_secuencia = true;
+    for (int i = 0; i < n; i++) {
+        char ip[64];
+        char puerto[16];
         int tamanio;
-        recv(socket_kmemory, &tamanio, sizeof(int), MSG_WAITALL);
+        if (!recibir_cadena(socket_kmemory, ip, sizeof(ip)) ||
+            !recibir_cadena(socket_kmemory, puerto, sizeof(puerto)) ||
+            !recibir_todo(socket_kmemory, &tamanio, sizeof(int))) abortar_sin_kernel_memory();
 
-        int sock = crear_conexion(ip, puerto);
+        // Si uno falla no se agregan los que siguen: quedarian con una base equivocada y
+        // se leeria la memoria de otro proceso. Se reintenta la proxima vez que haga falta.
+        if (i < num_ms || i >= MAX_MS || !sigue_la_secuencia) continue;
+
+        int sock = conectar_modulo(ip, puerto);
         if (sock == -1) {
             log_error(logger, "No se pudo conectar al Memory Stick %d (%s:%s)", i, ip, puerto);
+            sigue_la_secuencia = false;
             continue;
         }
-        send(sock, &mi_credencial, sizeof(int), 0);
-        send(sock, &cpu_id, sizeof(int), 0);
-        int ok = 0;
-        recv(sock, &ok, sizeof(int), MSG_WAITALL);
 
-        lista_ms[num_ms].socket      = sock;
-        lista_ms[num_ms].tamanio     = (uint32_t)tamanio;
-        lista_ms[num_ms].base_fisica = base;
-        base += (uint32_t)tamanio;
+        uint32_t base = num_ms == 0 ? 0 : lista_ms[num_ms - 1].base_fisica + lista_ms[num_ms - 1].tamanio;
+        lista_ms[num_ms] = (t_info_ms) { .socket = sock, .tamanio = tamanio, .base_fisica = base };
         num_ms++;
 
-        log_info(logger, "## Memory Stick %d conectado (%s:%s, %d bytes, base física %d)",
-                 num_ms - 1, ip, puerto, tamanio, lista_ms[num_ms - 1].base_fisica);
+        log_info(logger, "## Memory Stick %d conectado (%s:%s, %d bytes, base física %u)",
+                 i, ip, puerto, tamanio, base);
     }
     log_info(logger, "## %d Memory Stick(s) conectados en total", num_ms);
 }
 
+// La interrupcion dice a que turno de ejecucion va dirigida (el mismo numero que vino con
+// EJECUTAR_PROCESO). Asi, si llega tarde (el proceso ya se fue por una syscall), no
+// desaloja al siguiente; y si llega apenas se despacho el proceso, no se pierde.
 void* escuchar_interrupciones(void* arg) {
-    while (1) {
-        op_code cod = recibir_operacion(socket_interrupt);
-        if (cod == -1) break;
-        if (cod == INTERRUPCION) hay_interrupcion = 1;
+    (void) arg;
+    int cod, turno;
+    while ((cod = recibir_operacion(socket_interrupt)) != -1) {
+        if (cod != INTERRUPCION || !recibir_todo(socket_interrupt, &turno, sizeof(int))) break;
+        atomic_store(&turno_interrumpido, turno);
     }
     return NULL;
 }
 
-void ciclo_cpu(void) {
-    while (1) { // ciclo infinito
-        op_code codigo_operacion = recibir_operacion(socket_kscheduler);
-        if (codigo_operacion == -1) break;  
-        if (codigo_operacion != EJECUTAR_PROCESO) continue; 
+// ---------------- Decodificacion ----------------
 
-        // recibir el PID
-        t_list* lista_completa = recibir_paquete(socket_kscheduler);
-        int pid = *(int*)list_get(lista_completa, 0);
-        cpu_pid_actual = pid;
-        list_destroy_and_destroy_elements(lista_completa, free);
+#define MAX_OPERANDOS 2
 
-        // pedir contexto a KM
-        t_registros_cpu contexto = pedir_contexto(pid);
-        log_info(logger, "## PID: %d - volviendo: AX=%d BX=%d CX=%d DX=%d EAX=%d EBX=%d ECX=%d EDX=%d SI=%d DI=%d PC=%d",
-                 pid, contexto.ax, contexto.bx, contexto.cx, contexto.dx,
-                 contexto.eax, contexto.ebx, contexto.ecx, contexto.edx,
-                 contexto.si, contexto.di, contexto.pc);
+// Operandos que lleva cada instruccion: 'r' registro, 'n' numero, 't' texto.
+static const struct {
+    char* nombre;
+    char* operandos;
+} INSTRUCCIONES[] = {
+    { "NOOP",         ""   },
+    { "SET",          "rn" },
+    { "SUM",          "rr" },
+    { "SUB",          "rr" },
+    { "JNZ",          "rn" },
+    { "MOV_IN",       "r"  },
+    { "MOV_OUT",      "r"  },
+    { "COPY_MEM",     "r"  },
+    { "SLEEP",        "n"  },
+    { "STDIN",        "rr" },
+    { "STDOUT",       "rr" },
+    { "MUTEX_CREATE", "t"  },
+    { "MUTEX_LOCK",   "t"  },
+    { "MUTEX_UNLOCK", "t"  },
+    { "MEM_ALLOC",    "nn" },
+    { "MEM_FREE",     "n"  },
+    { "INIT_PROC",    "tn" },
+    { "EXIT",         ""   },
+};
 
-        hay_interrupcion = 0;
-        bool seguir_ejecutando = true;
-        bool guardar_al_salir = true;
-        // Si el proceso ya se va por su propia syscall (SLEEP, MEM_ALLOC, EXIT, etc)
-        // no hay que avisarle ademas al kernel que hubo una INTERRUPCION, aunque haya
-        // llegado justo en ese momento. Si lo hacemos, el kernel piensa que este PID
-        // quedo libre de nuevo y lo manda a OTRA cpu, mientras esta todavia esta
-        // esperando la respuesta de la syscall original -> mismo PID corriendo en 2 CPUs.
-        bool desalojado_por_syscall = false;
-        while (seguir_ejecutando) {
-        char* instruccion = fetch(pid, contexto.pc);
-        if (instruccion == NULL) {
-            log_error(logger, "## PID: %d - Kernel Memory desconectado, abortando ejecucion", pid);
-            exit(EXIT_FAILURE);
+static bool es_registro(char* texto) {
+    char* registros[] = { "PC", "AX", "BX", "CX", "DX", "EAX", "EBX", "ECX", "EDX", "SI", "DI" };
+    for (size_t i = 0; i < sizeof(registros) / sizeof(registros[0]); i++) {
+        if (strcmp(texto, registros[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool es_numero(char* texto) {
+    char* fin;
+    errno = 0;
+    long long valor = strtoll(texto, &fin, 10);
+    return fin != texto && *fin == '\0' && errno == 0 && valor >= INT32_MIN && valor <= UINT32_MAX;
+}
+
+static uint32_t a_numero(char* texto) {
+    return (uint32_t) strtoll(texto, NULL, 10);
+}
+
+// partes[0] es la instruccion y el resto sus operandos (NULL si no estan). Los scripts
+// los escribe una persona: hay que comprobar todo antes de usarlo.
+static bool instruccion_valida(char** partes) {
+    for (size_t i = 0; i < sizeof(INSTRUCCIONES) / sizeof(INSTRUCCIONES[0]); i++) {
+        if (strcmp(partes[0], INSTRUCCIONES[i].nombre) != 0) continue;
+
+        char* tipos = INSTRUCCIONES[i].operandos;
+        for (int j = 0; tipos[j] != '\0'; j++) {
+            char* operando = partes[j + 1];
+            if (operando == NULL) return false;
+            if (tipos[j] == 'r' && !es_registro(operando)) return false;
+            if (tipos[j] == 'n' && !es_numero(operando))   return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// ---------------- Avisos a Kernel Scheduler ----------------
+
+static t_paquete* crear_aviso(op_code codigo, int pid) {
+    t_paquete* paquete = crear_paquete();
+    paquete->codigo_operacion = codigo;
+    agregar_a_paquete(paquete, &pid, sizeof(int));
+    return paquete;
+}
+
+static void agregar_numero(t_paquete* paquete, uint32_t numero) {
+    agregar_a_paquete(paquete, &numero, sizeof(uint32_t));
+}
+
+static void agregar_texto(t_paquete* paquete, char* texto) {
+    agregar_a_paquete(paquete, texto, strlen(texto) + 1);
+}
+
+static t_paquete* crear_syscall(int pid, char* nombre) {
+    t_paquete* paquete = crear_aviso(SYSCALL, pid);
+    agregar_texto(paquete, nombre);
+    return paquete;
+}
+
+static void enviar_aviso(t_paquete* paquete) {
+    enviar_paquete(paquete, socket_kscheduler);
+    eliminar_paquete(paquete);
+}
+
+static void abortar_proceso(int pid, char* motivo) {
+    log_error(logger, "## PID: %d - No puede seguir: %s", pid, motivo);
+    t_paquete* paquete = crear_aviso(ABORTAR_PROCESO, pid);
+    agregar_texto(paquete, motivo);
+    enviar_aviso(paquete);
+}
+
+static void enviar_segfault(int pid, char* instruccion, uint32_t dir_logica) {
+    log_info(logger, "## PID: %d - SEGFAULT en %s (dir lógica: %u)", pid, instruccion, dir_logica);
+    enviar_aviso(crear_aviso(SEG_FAULT, pid));
+}
+
+static void guardar_antes_de_irse(int pid, t_registros_cpu contexto) {
+    log_info(logger, "## PID: %d - antes de irse: AX=%d BX=%d CX=%d DX=%d EAX=%d EBX=%d ECX=%d EDX=%d SI=%d DI=%d PC=%d",
+             pid, contexto.ax, contexto.bx, contexto.cx, contexto.dx,
+             contexto.eax, contexto.ebx, contexto.ecx, contexto.edx,
+             contexto.si, contexto.di, contexto.pc);
+    guardar_contexto(pid, &contexto);
+}
+
+// El contexto se guarda ANTES de avisarle al kernel. Al reves, el kernel puede mandar el
+// proceso a otra CPU y esa retomaria con los registros viejos.
+// Se guarda apuntando a la instruccion siguiente, que es desde donde tiene que seguir.
+static void enviar_syscall(t_paquete* syscall, int pid, t_registros_cpu contexto) {
+    contexto.pc++;
+    guardar_antes_de_irse(pid, contexto);
+    enviar_aviso(syscall);
+}
+
+static bool kernel_autoriza_seguir(void) {
+    int respuesta = 0;
+    return recibir_todo(socket_kscheduler, &respuesta, sizeof(int)) && respuesta == 1;
+}
+
+// ---------------- Ejecucion ----------------
+
+// Ejecuta una instruccion ya validada. Devuelve false si el proceso dejo la CPU (por una
+// syscall, un error o EXIT); en ese caso el kernel ya fue avisado.
+static bool ejecutar(int pid, t_registros_cpu* contexto, char** partes) {
+    char* instruccion = partes[0];
+    bool pc_modificado = false;
+
+    if (strcmp(instruccion, "NOOP") == 0) {
+
+    } else if (strcmp(instruccion, "SET") == 0) {
+        escribir_reg(contexto, partes[1], a_numero(partes[2]));
+        pc_modificado = strcmp(partes[1], "PC") == 0;
+
+    } else if (strcmp(instruccion, "SUM") == 0) {
+        uint32_t resultado = leer_reg(contexto, partes[1]) + leer_reg(contexto, partes[2]);
+        escribir_reg(contexto, partes[1], resultado);
+
+    } else if (strcmp(instruccion, "SUB") == 0) {
+        uint32_t resultado = leer_reg(contexto, partes[1]) - leer_reg(contexto, partes[2]);
+        escribir_reg(contexto, partes[1], resultado);
+
+    } else if (strcmp(instruccion, "JNZ") == 0) {
+        if (leer_reg(contexto, partes[1]) != 0) {
+            contexto->pc = a_numero(partes[2]);
+            pc_modificado = true;
+        }
+
+    } else if (strcmp(instruccion, "SLEEP") == 0) {
+        t_paquete* p = crear_syscall(pid, "SLEEP");
+        agregar_numero(p, a_numero(partes[1]));
+        enviar_syscall(p, pid, *contexto);
+        return false;
+
+    } else if (strcmp(instruccion, "STDIN") == 0 || strcmp(instruccion, "STDOUT") == 0) {
+        t_paquete* p = crear_syscall(pid, instruccion);
+        agregar_numero(p, leer_reg(contexto, partes[1])); // direccion logica
+        agregar_numero(p, leer_reg(contexto, partes[2])); // tamaño
+        enviar_syscall(p, pid, *contexto);
+        return false;
+
+    } else if (strcmp(instruccion, "MUTEX_CREATE") == 0) {
+        // crear mutex no bloquea al proceso, sigue ejecutando
+        t_paquete* p = crear_syscall(pid, "MUTEX_CREATE");
+        agregar_texto(p, partes[1]);
+        enviar_aviso(p);
+
+    } else if (strcmp(instruccion, "MUTEX_LOCK") == 0) {
+        t_paquete* p = crear_aviso(MUTEX_LOCK, pid);
+        agregar_texto(p, partes[1]);
+        enviar_syscall(p, pid, *contexto); // puede quedar bloqueado, y seguir en otra CPU
+        if (!kernel_autoriza_seguir()) return false;
+
+    } else if (strcmp(instruccion, "MUTEX_UNLOCK") == 0) {
+        // unlock no bloquea al proceso: solo se va si uso mal el mutex
+        t_paquete* p = crear_aviso(MUTEX_UNLOCK, pid);
+        agregar_texto(p, partes[1]);
+        enviar_aviso(p);
+        if (!kernel_autoriza_seguir()) return false;
+
+    } else if (strcmp(instruccion, "MEM_ALLOC") == 0) {
+        t_paquete* p = crear_syscall(pid, "MEM_ALLOC");
+        agregar_numero(p, a_numero(partes[1])); // id del segmento
+        agregar_numero(p, a_numero(partes[2])); // tamaño
+        enviar_syscall(p, pid, *contexto);
+        return false;
+
+    } else if (strcmp(instruccion, "MEM_FREE") == 0) {
+        t_paquete* p = crear_syscall(pid, "MEM_FREE");
+        agregar_numero(p, a_numero(partes[1]));
+        enviar_syscall(p, pid, *contexto);
+        return false;
+
+    } else if (strcmp(instruccion, "INIT_PROC") == 0) {
+        // el kernel nos devuelve el mismo PID enseguida para que sigamos
+        t_paquete* p = crear_syscall(pid, "INIT_PROC");
+        agregar_texto(p, partes[1]);
+        agregar_numero(p, a_numero(partes[2])); // prioridad
+        enviar_syscall(p, pid, *contexto);
+        return false;
+
+    } else if (strcmp(instruccion, "MOV_IN") == 0 || strcmp(instruccion, "MOV_OUT") == 0) {
+        bool es_lectura = strcmp(instruccion, "MOV_IN") == 0;
+        uint32_t dir_logica = leer_reg(contexto, es_lectura ? "SI" : "DI");
+        uint32_t tam = tamanio_reg(partes[1]);
+        uint32_t dir_fisica;
+        if (!traducir_direccion(dir_logica, tam, &dir_fisica)) {
+            enviar_segfault(pid, instruccion, dir_logica);
+            return false;
+        }
+
+        uint32_t valor = es_lectura ? 0 : leer_reg(contexto, partes[1]);
+        bool salio_bien = es_lectura ? leer_bytes_ms(dir_fisica, tam, &valor)
+                                     : escribir_bytes_ms(dir_fisica, tam, &valor);
+        if (!salio_bien) {
+            abortar_proceso(pid, "MEMORIA_INACCESIBLE");
+            return false;
+        }
+        if (es_lectura) {
+            escribir_reg(contexto, partes[1], valor);
+            pc_modificado = strcmp(partes[1], "PC") == 0;
+        }
+
+    } else if (strcmp(instruccion, "COPY_MEM") == 0) {
+        uint32_t tam = leer_reg(contexto, partes[1]);
+        uint32_t dir_origen = leer_reg(contexto, "SI");
+        uint32_t dir_destino = leer_reg(contexto, "DI");
+        uint32_t fis_origen, fis_destino;
+        if (!traducir_direccion(dir_origen, tam, &fis_origen)) {
+            enviar_segfault(pid, "COPY_MEM origen", dir_origen);
+            return false;
+        }
+        if (!traducir_direccion(dir_destino, tam, &fis_destino)) {
+            enviar_segfault(pid, "COPY_MEM destino", dir_destino);
+            return false;
+        }
+
+        void* buf = malloc(tam + 1);
+        bool salio_bien = leer_bytes_ms(fis_origen, tam, buf) && escribir_bytes_ms(fis_destino, tam, buf);
+        free(buf);
+        if (!salio_bien) {
+            abortar_proceso(pid, "MEMORIA_INACCESIBLE");
+            return false;
+        }
+
+    } else if (strcmp(instruccion, "EXIT") == 0) {
+        enviar_aviso(crear_aviso(FIN_PROCESO, pid));
+        return false;
+    }
+
+    if (!pc_modificado) contexto->pc++;
+    return true;
+}
+
+static void ejecutar_proceso(int pid, int turno) {
+    t_registros_cpu contexto;
+    if (!pedir_contexto(pid, &contexto)) {
+        abortar_proceso(pid, "SIN_CONTEXTO");
+        return;
+    }
+    log_info(logger, "## PID: %d - volviendo: AX=%d BX=%d CX=%d DX=%d EAX=%d EBX=%d ECX=%d EDX=%d SI=%d DI=%d PC=%d",
+             pid, contexto.ax, contexto.bx, contexto.cx, contexto.dx,
+             contexto.eax, contexto.ebx, contexto.ecx, contexto.edx,
+             contexto.si, contexto.di, contexto.pc);
+
+    while (1) {
+        char* linea = fetch(pid, contexto.pc);
+        if (linea == NULL) { // el script se termino sin un EXIT
+            abortar_proceso(pid, "INSTRUCCION_INVALIDA");
+            return;
         }
 
         // decode
-        char** partes = string_split(instruccion, " ");
+        char* resto = linea;
+        char* partes[1 + MAX_OPERANDOS] = { NULL };
+        char texto[strlen(linea) + 1];
+        strcpy(texto, linea);
+        for (int i = 0; i < 1 + MAX_OPERANDOS; i++) partes[i] = strtok_r(resto, " \t\r", &resto);
 
-        // execute
-        bool pc_modificado = false;
-
-        char* params = instruccion + strlen(partes[0]);
-        if (*params == ' ') params++;
-        log_info(logger, "## PID: %d - Ejecutando: %s - %s", pid, partes[0], params);
-
-        if (strcmp(partes[0], "NOOP") == 0) {
-
-
-        } else if (strcmp(partes[0], "SET") == 0) {
-            escribir_reg(&contexto, partes[1], atoi(partes[2]));
-            if (strcmp(partes[1], "PC") == 0) pc_modificado = true;
-
-        } else if (strcmp(partes[0], "SUM") == 0) {
-            uint32_t resultado = leer_reg(&contexto, partes[1]) + leer_reg(&contexto, partes[2]);
-            escribir_reg(&contexto, partes[1], resultado);
-
-        } else if (strcmp(partes[0], "SUB") == 0) {
-            uint32_t resultado = leer_reg(&contexto, partes[1]) - leer_reg(&contexto, partes[2]);
-            escribir_reg(&contexto, partes[1], resultado);
-
-        } else if (strcmp(partes[0], "JNZ") == 0) {
-            if (leer_reg(&contexto, partes[1]) != 0) {
-                contexto.pc = atoi(partes[2]);
-                pc_modificado = true;
-            }
-
-        } else if (strcmp(partes[0], "SLEEP") == 0) {
-            int tiempo = atoi(partes[1]);
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = SYSCALL;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, "SLEEP", strlen("SLEEP") + 1);
-            agregar_a_paquete(p, &tiempo, sizeof(int));
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-            seguir_ejecutando = false;
-            desalojado_por_syscall = true;
-
-        } else if (strcmp(partes[0], "STDIN") == 0) {
-            uint32_t dir_logica = leer_reg(&contexto, partes[1]);
-            uint32_t tam = leer_reg(&contexto, partes[2]);
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = SYSCALL;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, "STDIN", strlen("STDIN") + 1);
-            agregar_a_paquete(p, &dir_logica, sizeof(uint32_t));
-            agregar_a_paquete(p, &tam, sizeof(uint32_t));
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-            seguir_ejecutando = false;
-            desalojado_por_syscall = true;
-
-        } else if (strcmp(partes[0], "STDOUT") == 0) {
-            uint32_t dir_logica = leer_reg(&contexto, partes[1]);
-            uint32_t tam = leer_reg(&contexto, partes[2]);
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = SYSCALL;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, "STDOUT", strlen("STDOUT") + 1);
-            agregar_a_paquete(p, &dir_logica, sizeof(uint32_t));
-            agregar_a_paquete(p, &tam, sizeof(uint32_t));
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-            seguir_ejecutando = false;
-            desalojado_por_syscall = true;
-
-        } else if (strcmp(partes[0], "MUTEX_CREATE") == 0) {
-            int len = strlen(partes[1]) + 1;
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = SYSCALL;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, "MUTEX_CREATE", strlen("MUTEX_CREATE") + 1);
-            agregar_a_paquete(p, partes[1], len);
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-            // crear mutex no bloquea al proceso, sigue ejecutando
-
-        } else if (strcmp(partes[0], "MUTEX_LOCK") == 0) {
-            int len = strlen(partes[1]) + 1;
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = MUTEX_LOCK;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, partes[1], len);
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-            int respuesta_lock = 0;
-            recv(socket_kscheduler, &respuesta_lock, sizeof(int), 0);
-            if (respuesta_lock != 1) { // bloqueado
-                seguir_ejecutando = false;
-                desalojado_por_syscall = true;
-            }
-
-        } else if (strcmp(partes[0], "MUTEX_UNLOCK") == 0) {
-            int len = strlen(partes[1]) + 1;
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = MUTEX_UNLOCK;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, partes[1], len);
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-            int respuesta_unlock = 0;
-            recv(socket_kscheduler, &respuesta_unlock, sizeof(int), 0);
-            // unlock no bloquea al proceso, sigue ejecutando
-
-        } else if (strcmp(partes[0], "MEM_ALLOC") == 0) {
-            int id_seg = atoi(partes[1]);
-            int tam = atoi(partes[2]);
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = SYSCALL;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, "MEM_ALLOC", strlen("MEM_ALLOC") + 1);
-            agregar_a_paquete(p, &id_seg, sizeof(int));
-            agregar_a_paquete(p, &tam, sizeof(int));
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-            seguir_ejecutando = false;
-            desalojado_por_syscall = true;
-
-        } else if (strcmp(partes[0], "MEM_FREE") == 0) {
-            int id_seg = atoi(partes[1]);
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = SYSCALL;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, "MEM_FREE", strlen("MEM_FREE") + 1);
-            agregar_a_paquete(p, &id_seg, sizeof(int));
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-            seguir_ejecutando = false;
-            desalojado_por_syscall = true;
-
-        } else if (strcmp(partes[0], "INIT_PROC") == 0) {
-            int len = strlen(partes[1]) + 1;
-            int prioridad = atoi(partes[2]);
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = SYSCALL;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            agregar_a_paquete(p, "INIT_PROC", strlen("INIT_PROC") + 1);
-            agregar_a_paquete(p, partes[1], len);
-            agregar_a_paquete(p, &prioridad, sizeof(int));
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-            seguir_ejecutando = false;
-            // aca tampoco: el kernel nos devuelve el mismo PID de una para que sigamos
-            desalojado_por_syscall = true;
-
-        // 
-        } else if (strcmp(partes[0], "MOV_IN") == 0) {
-            uint32_t dir_logica = leer_reg(&contexto, "SI");
-            uint32_t tam = tamanio_reg(partes[1]);
-            uint32_t dir_fisica;
-            if (!traducir_direccion(dir_logica, tam, &dir_fisica)) {
-                log_info(logger, "## PID: %d - SEGFAULT en MOV_IN (dir lógica: %d)", pid, dir_logica);
-                enviar_segfault(pid);
-                guardar_al_salir = false;
-                seguir_ejecutando = false;
-                desalojado_por_syscall = true;
-            } else {
-                uint32_t valor = 0;
-                leer_bytes_ms(dir_fisica, tam, &valor);
-                escribir_reg(&contexto, partes[1], valor);
-            }
-
-        } else if (strcmp(partes[0], "MOV_OUT") == 0) {
-            uint32_t dir_logica = leer_reg(&contexto, "DI");
-            uint32_t tam = tamanio_reg(partes[1]);
-            uint32_t dir_fisica;
-            if (!traducir_direccion(dir_logica, tam, &dir_fisica)) {
-                log_info(logger, "## PID: %d - SEGFAULT en MOV_OUT (dir lógica: %d)", pid, dir_logica);
-                enviar_segfault(pid);
-                guardar_al_salir = false;
-                seguir_ejecutando = false;
-                desalojado_por_syscall = true;
-            } else {
-                uint32_t valor = leer_reg(&contexto, partes[1]);
-                escribir_bytes_ms(dir_fisica, tam, &valor);
-            }
-
-        } else if (strcmp(partes[0], "COPY_MEM") == 0) {
-            uint32_t tam = leer_reg(&contexto, partes[1]);
-            uint32_t dir_origen = leer_reg(&contexto, "SI");
-            uint32_t dir_destino = leer_reg(&contexto, "DI");
-            uint32_t fis_origen, fis_destino;
-            if (!traducir_direccion(dir_origen, tam, &fis_origen)) {
-                log_info(logger, "## PID: %d - SEGFAULT en COPY_MEM origen (dir lógica: %d)", pid, dir_origen);
-                enviar_segfault(pid);
-                guardar_al_salir = false;
-                seguir_ejecutando = false;
-                desalojado_por_syscall = true;
-            } else if (!traducir_direccion(dir_destino, tam, &fis_destino)) {
-                log_info(logger, "## PID: %d - SEGFAULT en COPY_MEM destino (dir lógica: %d)", pid, dir_destino);
-                enviar_segfault(pid);
-                guardar_al_salir = false;
-                seguir_ejecutando = false;
-                desalojado_por_syscall = true;
-            } else {
-                void* buf = malloc(tam);
-                leer_bytes_ms(fis_origen, tam, buf);
-                escribir_bytes_ms(fis_destino, tam, buf);
-                free(buf);
-            }
-
-        } else if (strcmp(partes[0], "EXIT") == 0) {
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = FIN_PROCESO;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-            seguir_ejecutando = false;
-            guardar_al_salir = false;
-            desalojado_por_syscall = true;
-
+        // execute (un renglon en blanco no hace nada)
+        bool sigue = true;
+        if (partes[0] == NULL) {
+            contexto.pc++;
+        } else if (!instruccion_valida(partes)) {
+            log_error(logger, "## PID: %d - No se entiende la instruccion %u: '%s'", pid, contexto.pc, texto);
+            abortar_proceso(pid, "INSTRUCCION_INVALIDA");
+            sigue = false;
+        } else {
+            char* params = strchr(texto, ' ');
+            log_info(logger, "## PID: %d - Ejecutando: %s - %s", pid, partes[0], params == NULL ? "" : params + 1);
+            sigue = ejecutar(pid, &contexto, partes);
         }
+        free(linea);
+        if (!sigue) return;
 
-        if (!pc_modificado) contexto.pc++;
-        string_array_destroy(partes);
-        free(instruccion);
-        if (!desalojado_por_syscall && hay_interrupcion) {
+        // check interrupt
+        int esperado = turno;
+        if (atomic_compare_exchange_strong(&turno_interrumpido, &esperado, 0)) {
             log_info(logger, "## Interrupción recibida");
-            seguir_ejecutando = false;
+            guardar_antes_de_irse(pid, contexto);
+            enviar_aviso(crear_aviso(INTERRUPCION, pid));
+            return;
         }
-        }
-
-
-        if (guardar_al_salir) {
-            log_info(logger, "## PID: %d - antes de irse: AX=%d BX=%d CX=%d DX=%d EAX=%d EBX=%d ECX=%d EDX=%d SI=%d DI=%d PC=%d",
-                     pid, contexto.ax, contexto.bx, contexto.cx, contexto.dx,
-                     contexto.eax, contexto.ebx, contexto.ecx, contexto.edx,
-                     contexto.si, contexto.di, contexto.pc);
-            guardar_contexto(pid, &contexto);
-        }
-        if (!desalojado_por_syscall && hay_interrupcion) {
-            hay_interrupcion = 0;
-            t_paquete* p = crear_paquete();
-            p->codigo_operacion = INTERRUPCION;
-            agregar_a_paquete(p, &pid, sizeof(int));
-            enviar_paquete(p, socket_kscheduler);
-            eliminar_paquete(p);
-        }
-        hay_interrupcion = 0;
     }
 }
 
-t_registros_cpu pedir_contexto(int pid) { 
-    // devuelve el contexto del proceso con el PID dado en forma de struct, obteniéndolo del kernel memory
-    t_paquete* paquete = crear_paquete();
-    paquete->codigo_operacion = PEDIR_CONTEXTO;
-    agregar_a_paquete(paquete, &pid, sizeof(int));
+void ciclo_cpu(void) {
+    while (recibir_operacion(socket_kscheduler) == EJECUTAR_PROCESO) {
+        t_list* campos = recibir_campos(socket_kscheduler, "ii"); // pid, turno
+        if (campos == NULL) break;
+        cpu_pid_actual = *(int*) list_get(campos, 0);
+        int turno      = *(int*) list_get(campos, 1);
+        list_destroy_and_destroy_elements(campos, free);
+
+        ejecutar_proceso(cpu_pid_actual, turno);
+    }
+}
+
+// Le pide a Kernel Memory los registros y la tabla de segmentos del proceso.
+// Devuelve false si Kernel Memory no conoce ese PID.
+bool pedir_contexto(int pid, t_registros_cpu* contexto) {
+    t_paquete* paquete = crear_aviso(PEDIR_CONTEXTO, pid);
     enviar_paquete(paquete, socket_kmemory);
     eliminar_paquete(paquete);
 
-    t_registros_cpu contexto;
-    int tamanio_buffer;
-    void* buffer = recibir_buffer(&tamanio_buffer, socket_kmemory);
+    int tamanio;
+    char* buffer = recibir_buffer(&tamanio, socket_kmemory);
+    if (buffer == NULL) abortar_sin_kernel_memory();
 
-    int offset = 0;
-    memcpy(&contexto, buffer + offset, sizeof(t_registros_cpu));
-    offset += sizeof(t_registros_cpu);
-
-    // 
     num_segmentos = 0;
-    if (tamanio_buffer > offset) {
-        memcpy(&num_segmentos, buffer + offset, sizeof(int));
-        offset += sizeof(int);
-        for (int i = 0; i < num_segmentos && i < MAX_SEGMENTOS; i++) {
-            memcpy(&tabla_segmentos[i], buffer + offset, sizeof(t_segmento));
-            offset += sizeof(t_segmento);
+    int tamanio_fijo = sizeof(t_registros_cpu) + sizeof(int);
+    bool valido = tamanio >= tamanio_fijo;
+    if (valido) {
+        int cantidad;
+        memcpy(contexto, buffer, sizeof(t_registros_cpu));
+        memcpy(&cantidad, buffer + sizeof(t_registros_cpu), sizeof(int));
+
+        valido = cantidad >= 0 && cantidad <= MAX_SEGMENTOS &&
+                 tamanio == tamanio_fijo + cantidad * (int) sizeof(t_segmento);
+        if (valido) {
+            memcpy(tabla_segmentos, buffer + tamanio_fijo, cantidad * sizeof(t_segmento));
+            num_segmentos = cantidad;
         }
     }
 
     free(buffer);
-    return contexto;
+    return valido;
 }
 
+// Espera la confirmacion de KM: hasta que no la tiene, otra CPU podria leer el contexto viejo.
 void guardar_contexto(int pid, t_registros_cpu* contexto) {
-    t_paquete* paquete = crear_paquete();
-    paquete->codigo_operacion = GUARDAR_CONTEXTO;
-    agregar_a_paquete(paquete, &pid, sizeof(int));
+    t_paquete* paquete = crear_aviso(GUARDAR_CONTEXTO, pid);
     agregar_a_paquete(paquete, contexto, sizeof(t_registros_cpu));
     enviar_paquete(paquete, socket_kmemory);
     eliminar_paquete(paquete);
+
+    int ok;
+    if (!recibir_todo(socket_kmemory, &ok, sizeof(int))) abortar_sin_kernel_memory();
 }
 
+// Devuelve NULL si el script no tiene una instruccion en esa posicion.
 char* fetch(int pid, uint32_t program_counter) {
-    t_paquete* paquete = crear_paquete();
-    paquete->codigo_operacion = PEDIR_INSTRUCCIONES;
-    agregar_a_paquete(paquete, &pid, sizeof(int));
-    agregar_a_paquete(paquete, &program_counter, sizeof(uint32_t));
+    t_paquete* paquete = crear_aviso(PEDIR_INSTRUCCIONES, pid);
+    agregar_numero(paquete, program_counter);
     enviar_paquete(paquete, socket_kmemory);
     eliminar_paquete(paquete);
 
     log_info(logger, "## PID: %d - FETCH - Program Counter: %d", pid, program_counter);
 
-    if (recibir_operacion(socket_kmemory) == -1) {
-        log_error(logger, "Kernel Memory se desconectó durante FETCH");
+    int size;
+    char* instruccion = NULL;
+    if (recibir_operacion(socket_kmemory) == -1 ||
+        (instruccion = recibir_buffer(&size, socket_kmemory)) == NULL) abortar_sin_kernel_memory();
+
+    if (size == 0) {
+        free(instruccion);
         return NULL;
     }
-    int size;
-    char* instruccion = recibir_buffer(&size, socket_kmemory);
     return instruccion;
 }
 
-
+static int conectar_o_salir(char* ip, char* puerto, char* nombre) {
+    int sock = conectar_modulo(ip, puerto);
+    if (sock == -1) {
+        log_error(logger, "No se pudo conectar con %s (%s:%s)", nombre, ip, puerto);
+        exit(EXIT_FAILURE);
+    }
+    log_info(logger, "Handshake exitoso con %s", nombre);
+    return sock;
+}
 
 int main(int argc, char* argv[]) {
    if (argc < 3) {
@@ -582,107 +667,13 @@ int main(int argc, char* argv[]) {
    snprintf(nombre_log, sizeof(nombre_log), "cpu_%d.log", cpu_id);
    logger = log_create(nombre_log, "CPU", true, log_level);
 
-    // conexion a Kernel Scheduler 
-   socket_kscheduler = crear_conexion(ip_kscheduler, puerto_kscheduler);
-   if (socket_kscheduler == -1) {
-       log_error(logger, "No se pudo conectar al kernel scheduler");
-       return EXIT_FAILURE;
-   }
-   log_info(logger, "Conectado al kernel scheduler");
-
-
-   t_modulo mi_credencial = CPU;
-   if (send(socket_kscheduler, &mi_credencial, sizeof(int), 0) == -1) {
-       log_error(logger, "Error al enviar identificacion al kernel scheduler");
-       close(socket_kscheduler);
-       return EXIT_FAILURE;
-   }
-   if (send(socket_kscheduler, &cpu_id, sizeof(int), 0) == -1) {
-       log_error(logger, "Error al enviar cpu_id al kernel scheduler");
-       close(socket_kscheduler);
-       return EXIT_FAILURE;
-   }
-   int confirmacion = 0;
-   if (recv(socket_kscheduler, &confirmacion, sizeof(int), 0) > 0 && confirmacion == 1) {
-       log_info(logger, "Handshake exitoso con kernel scheduler");
-   } else {
-       log_error(logger, "Error en handshake con kernel scheduler");
-       close(socket_kscheduler);
-       return EXIT_FAILURE;
-   }
-
-
-    // conexion a Kernel Memory
-   socket_kmemory = crear_conexion(ip_kmemory, puerto_kmemory);
-   if (socket_kmemory == -1) {
-       log_error(logger, "No se pudo conectar al kernel memory");
-       close(socket_kscheduler);  // cierro el socket ya que se conectó exitosamente antes
-       return EXIT_FAILURE;
-   }
-   log_info(logger, "Conectado al kernel memory");
-
-
-   if (send(socket_kmemory, &mi_credencial, sizeof(int), 0) == -1) {
-       log_error(logger, "Error al enviar identificacion al kernel memory");
-       close(socket_kscheduler);
-       close(socket_kmemory); // cierro ambos sockets por el error de conexion
-       return EXIT_FAILURE;
-   }
-   if (send(socket_kmemory, &cpu_id, sizeof(int), 0) == -1) {
-       log_error(logger, "Error al enviar cpu_id al kernel memory");
-       close(socket_kscheduler);
-       close(socket_kmemory);
-       return EXIT_FAILURE;
-   }
-   confirmacion = 0;
-   if (recv(socket_kmemory, &confirmacion, sizeof(int), 0) > 0 && confirmacion == 1) {
-       log_info(logger, "Handshake exitoso con kernel memory");
-   } else {
-       log_error(logger, "Error en handshake con kernel memory");
-       close(socket_kscheduler);
-       close(socket_kmemory);
-       return EXIT_FAILURE;
-   }
+   socket_kscheduler = conectar_o_salir(ip_kscheduler, puerto_kscheduler, "kernel scheduler");
+   socket_kmemory    = conectar_o_salir(ip_kmemory, puerto_kmemory, "kernel memory");
 
    // KM manda la lista de MSes justo después del handshake
-   conectar_memory_sticks(mi_credencial);
-   log_info(logger, "KM manda lista de Mses");
+   conectar_memory_sticks();
 
-    // conexion canal de interrupciones (KS)
-   socket_interrupt = crear_conexion(ip_kscheduler, puerto_kinterrupt);
-   if (socket_interrupt == -1) {
-       log_error(logger, "No se pudo conectar al canal de interrupciones");
-       close(socket_kscheduler);
-       close(socket_kmemory);
-       return EXIT_FAILURE;
-   }
-   log_info(logger, "Conectado al canal de interrupciones del kernel scheduler");
-
-   if (send(socket_interrupt, &mi_credencial, sizeof(int), 0) == -1) {
-       log_error(logger, "Error al enviar identificacion al canal de interrupciones");
-       close(socket_kscheduler);
-       close(socket_kmemory);
-       close(socket_interrupt);
-       return EXIT_FAILURE;
-   }
-   if (send(socket_interrupt, &cpu_id, sizeof(int), 0) == -1) {
-       log_error(logger, "Error al enviar cpu_id al canal de interrupciones");
-       close(socket_kscheduler);
-       close(socket_kmemory);
-       close(socket_interrupt);
-       return EXIT_FAILURE;
-   }
-   confirmacion = 0;
-   if (recv(socket_interrupt, &confirmacion, sizeof(int), 0) > 0 && confirmacion == 1) {
-       log_info(logger, "Handshake exitoso con canal de interrupciones");
-   } else {
-       log_error(logger, "Error en handshake del canal de interrupciones");
-       close(socket_kscheduler);
-       close(socket_kmemory);
-       close(socket_interrupt);
-       return EXIT_FAILURE;
-   }
-
+   socket_interrupt  = conectar_o_salir(ip_kscheduler, puerto_kinterrupt, "canal de interrupciones");
 
    pthread_t hilo_interrupt;
    pthread_create(&hilo_interrupt, NULL, escuchar_interrupciones, NULL);
@@ -720,4 +711,8 @@ void obtener_config(char* path_config) {
 
    log_level = log_level_from_string(config_get_string_value(config, "LOG_LEVEL"));
    segment_max_size = config_get_int_value(config, "SEGMENT_MAX_SIZE"); 
+   if ((int) segment_max_size <= 0) {
+       printf("ERROR: SEGMENT_MAX_SIZE tiene que ser mayor a 0\n");
+       exit(EXIT_FAILURE);
+   }
 }

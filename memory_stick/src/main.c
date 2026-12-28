@@ -6,8 +6,6 @@ t_config* config;
 t_log_level log_level;
 char* puerto_escucha;
 
-sem_t sem_cpus_libres;
-
 // Buffer de datos físicos del Memory Stick
 uint8_t* memoria;
 int tamanio_memoria;
@@ -34,8 +32,24 @@ int main(int argc, char* argv[]) {
 
     // Reservar el buffer de datos en RAM (tamanio recibido por argumento, no por config)
     tamanio_memoria = atoi(argv[2]);
-    memoria = malloc(tamanio_memoria);
-    memset(memoria, 0, tamanio_memoria);
+    if (tamanio_memoria <= 0) {
+        log_error(logger, "El tamanio tiene que ser un numero mayor a 0 (se recibio '%s')", argv[2]);
+        return EXIT_FAILURE;
+    }
+    memoria = calloc(tamanio_memoria, 1);
+    if (memoria == NULL) {
+        log_error(logger, "No hay memoria para un Memory Stick de %d bytes", tamanio_memoria);
+        return EXIT_FAILURE;
+    }
+
+    /* -------- SERVIDOR PARA CPUs -------- */
+    // Se abre antes de registrarse: en cuanto KM nos conoce, una CPU puede conectarse
+    int socket_servidor = iniciar_servidor(puerto_escucha);
+    if (socket_servidor < 0) {
+        log_error(logger, "No se pudo iniciar el servidor en puerto %s", puerto_escucha);
+        return EXIT_FAILURE;
+    }
+    log_info(logger, "Servidor escuchando en puerto %s", puerto_escucha);
 
     /* -------- REGISTRO ANTE KERNEL MEMORY -------- */
     char* ip_memKernel = config_get_string_value(config, "IP_KMEM");
@@ -53,19 +67,22 @@ int main(int argc, char* argv[]) {
     char* mi_puerto = config_get_string_value(config, "PUERTO_ESCUCHA");
 
     int tipo = MEMSTICK;
-    send(socket_kernel_memory, &tipo, sizeof(int), 0);
-    send(socket_kernel_memory, &tamanio_memoria, sizeof(int), 0);
+    enviar_todo(socket_kernel_memory, &tipo, sizeof(int));
+    enviar_todo(socket_kernel_memory, &tamanio_memoria, sizeof(int));
 
     // Enviar IP y puerto de escucha para que KM pueda informarlos a las CPUs
     int ip_len     = strlen(mi_ip) + 1;
     int puerto_len = strlen(mi_puerto) + 1;
-    send(socket_kernel_memory, &ip_len,     sizeof(int), 0);
-    send(socket_kernel_memory, mi_ip,       ip_len,      0);
-    send(socket_kernel_memory, &puerto_len, sizeof(int), 0);
-    send(socket_kernel_memory, mi_puerto,   puerto_len,  0);
+    enviar_todo(socket_kernel_memory, &ip_len,     sizeof(int));
+    enviar_todo(socket_kernel_memory, mi_ip,       ip_len);
+    enviar_todo(socket_kernel_memory, &puerto_len, sizeof(int));
+    enviar_todo(socket_kernel_memory, mi_puerto,   puerto_len);
 
-    int ok;
-    recv(socket_kernel_memory, &ok, sizeof(int), 0);
+    int ok = 0;
+    if (!recibir_todo(socket_kernel_memory, &ok, sizeof(int)) || ok != 1) {
+        log_error(logger, "Kernel Memory no acepto el registro");
+        return EXIT_FAILURE;
+    }
     log_info(logger, "## Conectado a Kernel Memory");
 
     // Hilo separado para atender operaciones que KM nos envíe por esta conexión
@@ -73,17 +90,6 @@ int main(int argc, char* argv[]) {
     pthread_create(&hilo_km, NULL, manejar_operaciones_km, NULL);
     pthread_detach(hilo_km);
 
-    /* -------- SERVIDOR PARA CPUs -------- */
-    int socket_servidor = iniciar_servidor(puerto_escucha);
-    if (socket_servidor < 0) {
-        log_error(logger, "No se pudo iniciar el servidor en puerto %s", puerto_escucha);
-        return EXIT_FAILURE;
-    }
-
-    cpus_conectadas = list_create();
-    sem_init(&sem_cpus_libres, 0, 0);
-
-    log_info(logger, "Servidor escuchando en puerto %s", puerto_escucha);
     servidor_cpus(socket_servidor);
 
     terminar_programa(socket_servidor, logger, config);
@@ -113,53 +119,69 @@ t_log* iniciar_logger(void) {
 void terminar_programa(int conexion, t_log* logger, t_config* config) {
     log_destroy(logger);
     config_destroy(config);
-    liberar_conexion(conexion);
+    close(conexion);
 }
 
 // -------- Lógica de lectura/escritura --------
 
+// La direccion y el tamanio llegan por la red. Se compara restando y no sumando
+// (dir + tam) porque la suma de dos uint32_t puede dar la vuelta y parecer valida.
+static bool rango_valido(uint32_t dir, uint32_t tam) {
+    uint32_t total = (uint32_t) tamanio_memoria;
+    return tam <= total && dir <= total - tam;
+}
+
 // Bucle que atiende operaciones LEER_MEMORIA y ESCRIBIR_MEMORIA sobre `socket`.
 // Se usa tanto para el socket con KM como para los sockets con cada CPU.
+// Vuelve cuando se corta la conexion o cuando llega un pedido invalido.
 static void atender_operaciones_memoria(int socket) {
     int cod_op;
 
     while ((cod_op = recibir_operacion(socket)) != -1) {
+        if (cod_op != LEER_MEMORIA && cod_op != ESCRIBIR_MEMORIA) {
+            log_warning(logger, "Operacion desconocida recibida: %d", cod_op);
+            continue;
+        }
+
+        // Recibir dirección física y cantidad de bytes
         uint32_t dir, tam;
+        if (!recibir_todo(socket, &dir, sizeof(uint32_t)) ||
+            !recibir_todo(socket, &tam, sizeof(uint32_t))) return;
+
+        if (!rango_valido(dir, tam)) {
+            log_error(logger, "Pedido fuera de rango (dir. %u, %u bytes): se corta la conexion", dir, tam);
+            return;
+        }
+
+        // La red se usa siempre con el mutex suelto: un cliente lento no frena a los demas
+        uint8_t* bytes = malloc(tam + 1);
 
         if (cod_op == LEER_MEMORIA) {
-            // Recibir dirección física y cantidad de bytes a leer
-            recv(socket, &dir, sizeof(uint32_t), MSG_WAITALL);
-            recv(socket, &tam, sizeof(uint32_t), MSG_WAITALL);
-
             usleep(memory_delay * 1000);
 
-            // Enviar los bytes pedidos directamente desde el buffer
             pthread_mutex_lock(&mutex_memoria);
-            send(socket, &memoria[dir], tam, 0);
+            memcpy(bytes, &memoria[dir], tam);
             pthread_mutex_unlock(&mutex_memoria);
 
+            enviar_todo(socket, bytes, tam);
             log_info(logger, "## Lectura de %d bytes", tam);
 
-        } else if (cod_op == ESCRIBIR_MEMORIA) {
-            // Recibir dirección física y cantidad de bytes a escribir
-            recv(socket, &dir, sizeof(uint32_t), MSG_WAITALL);
-            recv(socket, &tam, sizeof(uint32_t), MSG_WAITALL);
-
+        } else {
+            if (!recibir_todo(socket, bytes, tam)) {
+                free(bytes);
+                return;
+            }
             usleep(memory_delay * 1000);
 
-            // Escribir los bytes recibidos en el buffer
             pthread_mutex_lock(&mutex_memoria);
-            recv(socket, &memoria[dir], tam, MSG_WAITALL);
+            memcpy(&memoria[dir], bytes, tam);
             pthread_mutex_unlock(&mutex_memoria);
 
             int ok = 1;
-            send(socket, &ok, sizeof(int), 0);
-
+            enviar_todo(socket, &ok, sizeof(int));
             log_info(logger, "## Escritura de %d bytes", tam);
-
-        } else {
-            log_warning(logger, "Operacion desconocida recibida: %d", cod_op);
         }
+        free(bytes);
     }
 }
 
@@ -177,21 +199,29 @@ void* manejar_operaciones_km(void* arg) {
 
 // -------- Servidor de CPUs --------
 
-// Hilo lanzado por cada CPU que se conecta.
-// Envía confirmación y queda en bucle atendiendo lecturas/escrituras.
+// Hilo lanzado por cada conexion: la identifica, confirma y queda en bucle atendiendo
+// lecturas/escrituras. La identificacion se hace aca y no en el accept() para que un
+// cliente que se conecta y no manda nada no deje afuera a los demas.
 static void* hilo_cpu(void* arg) {
-    t_cliente* cliente = (t_cliente*)arg;
+    int socket = *(int*) arg;
+    free(arg);
+
+    int tipo, id;
+    if (!recibir_todo(socket, &tipo, sizeof(int)) || tipo != CPU ||
+        !recibir_todo(socket, &id, sizeof(int))) {
+        log_warning(logger, "Conexion que no es de una CPU, ignorando");
+        close(socket);
+        return NULL;
+    }
 
     int ok = 1;
-    send(cliente->socket, &ok, sizeof(int), 0);
-    log_info(logger, "## CPU %d Conectada", cliente->id);
+    enviar_todo(socket, &ok, sizeof(int));
+    log_info(logger, "## CPU %d Conectada", id);
 
-    atender_operaciones_memoria(cliente->socket);
+    atender_operaciones_memoria(socket);
 
-    log_warning(logger, "## CPU %d desconectada", cliente->id);
-    close(cliente->socket);
-    free(cliente->tipo);
-    free(cliente);
+    log_warning(logger, "## CPU %d desconectada", id);
+    close(socket);
     return NULL;
 }
 
@@ -204,23 +234,10 @@ void servidor_cpus(int socket_servidor) {
             continue;
         }
 
-        // Identificar el tipo de cliente (solo se esperan CPUs)
-        int tipo;
-        recv(socket_cliente, &tipo, sizeof(int), MSG_WAITALL);
-
-        if (tipo != CPU) {
-            log_warning(logger, "Conexion inesperada de tipo %d, ignorando", tipo);
-            close(socket_cliente);
-            continue;
-        }
-
-        t_cliente* cliente = malloc(sizeof(t_cliente));
-        cliente->socket = socket_cliente;
-        cliente->tipo = strdup("CPU");
-        recv(socket_cliente, &cliente->id, sizeof(int), MSG_WAITALL);
-
+        int* arg = malloc(sizeof(int));
+        *arg = socket_cliente;
         pthread_t hilo;
-        pthread_create(&hilo, NULL, hilo_cpu, cliente);
+        pthread_create(&hilo, NULL, hilo_cpu, arg);
         pthread_detach(hilo);
     }
 }
