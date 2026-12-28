@@ -1,92 +1,72 @@
-# tp-scaffold
+# R2D2: simulador de un sistema operativo distribuido
 
-Esta es una plantilla de proyecto diseñada para generar un TP de Sistemas
-Operativos de la UTN FRBA.
+[![Pruebas](https://github.com/sofiadeane/tp-2026-1c-R2D2/actions/workflows/pruebas.yml/badge.svg)](https://github.com/sofiadeane/tp-2026-1c-R2D2/actions/workflows/pruebas.yml)
 
-## Dependencias
+Trabajo práctico grupal de Sistemas Operativos (UTN FRBA, primer cuatrimestre de 2026),
+en C. Seis programas independientes se comunican por TCP y simulan un sistema operativo:
+planificación de procesos, memoria segmentada, intercambio a disco y entrada/salida.
 
-Para poder compilar y ejecutar el proyecto, es necesario tener instalada la
-biblioteca [so-commons-library] de la cátedra:
+El repositorio original del grupo se borró. Este se publicó a partir de una copia local, con
+la historia completa y el acuerdo del equipo. Después de la entrega se auditó y se
+corrigieron errores: [AUDITORIA.md](AUDITORIA.md) cuenta qué se encontró, qué se arregló y
+qué quedó pendiente.
+
+## Módulos
+
+| Módulo | Qué hace |
+|---|---|
+| `kernel_scheduler` | Planifica: FIFO, Round Robin o colas multinivel (CMN) con desalojo. Mutex con herencia de prioridades, suspensión de procesos y syscalls |
+| `kernel_memory` | Administra la memoria: segmentos, Best/Worst Fit, compactación e intercambio a SWAP. También entrega las instrucciones y guarda los contextos |
+| `cpu` | Ciclo de instrucción, traducción de direcciones e interrupciones |
+| `memory_stick` | Un banco de memoria física. Se pueden conectar varios, incluso con el sistema andando |
+| `swap` | Guarda en un archivo los segmentos de los procesos suspendidos |
+| `io` | Un dispositivo: `SLEEP`, `STDIN` o `STDOUT` |
+| `utils` | Biblioteca común: conexiones y paquetes |
+
+```mermaid
+flowchart LR
+    io[io] <--> ks[kernel_scheduler]
+    cpu[cpu] <--> ks
+    ks <--> km[kernel_memory]
+    cpu <--> km
+    cpu <--> ms[memory_stick]
+    km <--> ms
+    km <--> swap[swap]
+```
+
+## Compilar y probar
+
+Solo compila en Linux. Con Docker anda en cualquier sistema:
 
 ```bash
-git clone https://github.com/sisoputnfrba/so-commons-library
-cd so-commons-library
-make debug
-make install
+git clone --recurse-submodules https://github.com/sofiadeane/tp-2026-1c-R2D2
+cd tp-2026-1c-R2D2
+docker build -t r2d2 .
+docker run --rm --init -v "$PWD":/tp r2d2 tests/run_tests.sh
 ```
 
-## Compilación y ejecución
+`tests/run_tests.sh` compila los seis módulos y corre [tests/pruebas.py](tests/pruebas.py):
+31 pruebas que levantan el sistema completo, le hacen ejecutar scripts y miran cómo termina
+cada proceso. Las que empiezan con `red_` se conectan como un cliente hostil y mandan datos
+inválidos. GitHub Actions corre lo mismo en cada push.
 
-Cada módulo del proyecto se compila de forma independiente a través de un
-archivo `makefile`. Para compilar un módulo, es necesario ejecutar el comando
-`make` desde la carpeta correspondiente.
+Sin Docker hace falta instalar la [so-commons-library] y correr `make` en cada módulo.
 
-El ejecutable resultante de la compilación se guardará en la carpeta `bin` del
-módulo. Ejemplo:
+## Usarlo a mano
 
-```sh
-cd kernel
-make
-./bin/kernel
-```
-
-## Importar desde Visual Studio Code
-
-Para importar el workspace, debemos abrir el archivo `tp.code-workspace` desde
-la interfaz o ejecutando el siguiente comando desde la carpeta raíz del
-repositorio:
+Cada módulo va en su terminal, dentro de su carpeta y en este orden:
 
 ```bash
-code tp.code-workspace
+cd kernel_memory    && ./bin/kernel_memory kernel_memory.config
+cd swap             && ./bin/swap swap.config
+cd memory_stick     && ./bin/memory_stick memory_stick.config 256
+cd kernel_scheduler && ./bin/kernel_scheduler scheduler.config PLANI_PRE_0.prc
+cd io               && ./bin/io io.config SLEEP
+cd cpu              && ./bin/cpu cpu.config 0
 ```
 
-## Checkpoint
-
-Para cada checkpoint de control obligatorio, se debe crear un tag en el
-repositorio con el siguiente formato:
-
-```
-checkpoint-{número}
-```
-
-Donde `{número}` es el número del checkpoint, ejemplo: `checkpoint-1`.
-
-Para crear un tag y subirlo al repositorio, podemos utilizar los siguientes
-comandos:
-
-```bash
-git tag -a checkpoint-{número} -m "Checkpoint {número}"
-git push origin checkpoint-{número}
-```
-
-> [!WARNING]
-> Asegúrense de que el código compila y cumple con los requisitos del checkpoint
-> antes de subir el tag.
-
-## Entrega
-
-Para desplegar el proyecto en una máquina Ubuntu Server, podemos utilizar el
-script [so-deploy] de la cátedra:
-
-```bash
-git clone https://github.com/sisoputnfrba/so-deploy.git
-cd so-deploy
-./deploy.sh -r=release -p=utils -p=kernel_scheduler -p=kernel_memory -p=cpu -p=memory_stick -p=swap -p=io "tp-{año}-{cuatri}-{grupo}"
-```
-
-El mismo se encargará de instalar las Commons, clonar el repositorio del grupo
-y compilar el proyecto en la máquina remota.
-
-> [!NOTE]
-> Ante cualquier duda, pueden consultar la documentación en el repositorio de
-> [so-deploy], o utilizar el comando `./deploy.sh --help`.
-
-## Guías útiles
-
-- [Cómo interpretar errores de compilación](https://docs.utnso.com.ar/primeros-pasos/primer-proyecto-c#errores-de-compilacion)
-- [Cómo utilizar el debugger](https://docs.utnso.com.ar/guias/herramientas/debugger)
-- [Cómo configuramos Visual Studio Code](https://docs.utnso.com.ar/guias/herramientas/code)
-- **[Guía de despliegue de TP](https://docs.utnso.com.ar/guías/herramientas/deploy)**
+El último argumento de `kernel_scheduler` es el script del proceso inicial. Se busca en
+`SCRIPTS_BASEPATH` (`kernel_memory.config`), que apunta a [las pruebas de la cátedra][pruebas].
 
 [so-commons-library]: https://github.com/sisoputnfrba/so-commons-library
-[so-deploy]: https://github.com/sisoputnfrba/so-deploy
+[pruebas]: https://github.com/sisoputnfrba/plug-n-pray-pruebas
