@@ -1,0 +1,19 @@
+name: Pruebas
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Armar el entorno
+        run: docker build -t r2d2 .
+      - name: Compilar y correr las pruebas de punta a punta
+        run: docker run --rm --init -v "$PWD":/tp r2d2 tests/run_tests.sh
